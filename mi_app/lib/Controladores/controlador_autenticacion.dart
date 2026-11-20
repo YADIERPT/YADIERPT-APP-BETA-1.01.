@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -9,11 +10,21 @@ import '../Servicios/servicio_criptografia.dart';
 import '../Servicios/secure_storage_service.dart';
 import '../Servicios/servicio_autenticacion_supabase.dart';
 import '../Servicios/servicio_realtime.dart';
+import '../Servicios/servicio_supabase.dart';
+import '../Servicios/servicio_conectividad.dart';
+import '../Servicios/sync_service.dart';
+import 'package:uuid/uuid.dart';
 
 /// Alias semántico para el controlador de personal / colaboradores
 typedef ControladorEmpleados = ControladorAutenticacion;
 
 class ControladorAutenticacion extends ChangeNotifier {
+  /// UUID fijo e inmutable para la cuenta dueña predeterminada
+  static const String uuidDuenoPredeterminado = '00000000-0000-4000-8000-000000000001';
+
+  bool _baseDatosLista = false;
+  bool get baseDatosLista => _baseDatosLista;
+
   Colaborador? _usuarioActual;
   List<Colaborador> _colaboradores = [];
 
@@ -73,6 +84,7 @@ class ControladorAutenticacion extends ChangeNotifier {
           final claveSegura = await hashearClaveKdf('123456', 'VO-4092');
           final admin = Colaborador(
             id: 'VO-4092',
+            uuid: uuidDuenoPredeterminado,
             nombre: 'Admin Vivero',
             clave: claveSegura,
             rol: RolUsuario.duena,
@@ -93,15 +105,135 @@ class ControladorAutenticacion extends ChangeNotifier {
         final claveSegura = await hashearClaveKdf('123456', 'VO-4092');
         final admin = Colaborador(
           id: 'VO-4092',
+          uuid: uuidDuenoPredeterminado,
           nombre: 'Admin Vivero',
           clave: claveSegura,
           rol: RolUsuario.duena,
         );
         await registrarColaborador(admin, yaHasheada: true);
         debugPrint('Cuenta administradora VO-4092 sembrada exitosamente.');
+      } else {
+        // Garantizar que la cuenta local VO-4092 tenga siempre rol Dueña, UUID fijo y clave válida
+        final adminActual = resultados.first;
+        final String claveActual = adminActual['clave']?.toString() ?? '';
+        final bool claveValida = claveActual.isNotEmpty &&
+            await ServicioCriptografia.verificarClave(
+              claveIngresada: '123456',
+              hashAlmacenado: claveActual,
+              salt: 'VO-4092',
+            );
+
+        if (!claveValida ||
+            adminActual['rol']?.toString().toLowerCase().contains('due') != true ||
+            adminActual['uuid']?.toString() != uuidDuenoPredeterminado) {
+          final nuevoHash = await hashearClaveKdf('123456', 'VO-4092');
+          await db.update(
+            'colaboradores',
+            {
+              'uuid': uuidDuenoPredeterminado,
+              'nombre': 'Admin Vivero',
+              'clave': nuevoHash,
+              'rol': 'Dueño',
+              'is_synced': 1,
+              'sync_estado': 'sincronizado',
+              'updated_at': DateTime.now().toUtc().toIso8601String(),
+            },
+            where: 'id = ? COLLATE NOCASE',
+            whereArgs: ['VO-4092'],
+          );
+          debugPrint('Cuenta administradora VO-4092 sincronizada y verificada con éxito.');
+        }
       }
     } catch (e, stackTrace) {
       debugPrint('Aviso en cargarUsuariosPorDefecto: $e\n$stackTrace');
+    } finally {
+      _baseDatosLista = true;
+      notifyListeners();
+    }
+  }
+
+  /// Descarga silenciosamente los colaboradores registrados en Supabase Cloud al abrir Login
+  /// para garantizar que nuevos empleados creados desde otro terminal puedan ingresar de inmediato.
+  Future<void> sincronizarColaboradoresDesdeNubeSilencioso() async {
+    if (_colaboradoresPrueba != null) return;
+    if (!ServicioSupabase.instancia.estaInicializado) return;
+
+    try {
+      final hayRed = await ServicioConectividad.instancia.tieneConexion().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => false,
+      );
+      if (!hayRed) return;
+
+      final client = ServicioSupabase.instancia.client;
+      if (client == null) return;
+
+      final List<dynamic> remotos = await client
+          .from('colaboradores')
+          .select()
+          .timeout(const Duration(seconds: 4), onTimeout: () => []);
+
+      if (remotos.isEmpty) return;
+
+      final db = await BaseDeDatos.instancia.database;
+      await db.transaction((txn) async {
+        for (final item in remotos) {
+          if (item is! Map) continue;
+          final Map<String, dynamic> remoto = Map<String, dynamic>.from(item);
+
+          String codigoLocal = (remoto['codigo_local']?.toString().trim().isNotEmpty == true)
+              ? remoto['codigo_local'].toString().trim().toUpperCase()
+              : (remoto['id']?.toString().trim().toUpperCase() ?? '');
+          if (codigoLocal.isEmpty) continue;
+
+          final String uuid = (codigoLocal == 'VO-4092')
+              ? uuidDuenoPredeterminado
+              : (remoto['uuid']?.toString() ?? const Uuid().v4());
+
+          final String claveRemota = remoto['clave']?.toString().trim() ?? '';
+          final String rolNorm = (remoto['rol']?.toString().toLowerCase().contains('due') == true)
+              ? 'Dueño'
+              : 'Empleado';
+
+          final existente = await txn.query(
+            'colaboradores',
+            where: 'id = ? COLLATE NOCASE OR uuid = ?',
+            whereArgs: [codigoLocal, uuid],
+            limit: 1,
+          );
+
+          String claveAGuardar = claveRemota;
+          if (claveAGuardar.isEmpty && existente.isNotEmpty) {
+            claveAGuardar = existente.first['clave']?.toString() ?? '';
+          }
+
+          final registro = {
+            'id': codigoLocal,
+            'uuid': uuid,
+            'nombre': remoto['nombre']?.toString().trim() ?? '',
+            'clave': claveAGuardar,
+            'rol': rolNorm,
+            'activo': (remoto['activo'] == false || remoto['activo'] == 0) ? 0 : 1,
+            'auth_user_id': remoto['auth_user_id']?.toString(),
+            'email': remoto['email']?.toString(),
+            'is_synced': 1,
+            'sync_estado': 'sincronizado',
+            'created_at': remoto['created_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+            'updated_at': remoto['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+          };
+
+          await txn.insert(
+            'colaboradores',
+            registro,
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      });
+
+      await obtenerColaboradores();
+      debugPrint('ControladorAutenticacion: Sincronización silenciosa de colaboradores completada (${remotos.length} registros).');
+    } catch (e) {
+      debugPrint('ControladorAutenticacion: Aviso en sincronizarColaboradoresDesdeNubeSilencioso (ignorado): $e');
     }
   }
 
@@ -152,6 +284,8 @@ class ControladorAutenticacion extends ChangeNotifier {
       }
 
       await obtenerColaboradores();
+      // Disparar sincronización inmediata a Supabase en segundo plano
+      SyncService.instancia.pushLocalChanges().ignore();
       return true;
     } catch (e, stackTrace) {
       debugPrint('Error crítico en registrarColaborador: $e\n$stackTrace');
@@ -183,14 +317,15 @@ class ControladorAutenticacion extends ChangeNotifier {
   }
 
   /// Inicia sesión verificando credenciales con sanitización Trim & UpperCase,
-  /// consulta SQL insensible a mayúsculas mediante COLLATE NOCASE, tolerancia a variantes de ID
-  /// y protocolo de Auto-Sanación para la cuenta de la dueña (VO-4092 / 123456).
+  /// consulta SQL insensible a mayúsculas mediante COLLATE NOCASE, tolerancia a variantes de ID,
+  /// validación SQLite local Offline-First como prioridad absoluta, y tareas de red desacopladas en segundo plano.
   Future<bool> iniciarSesion(String idONombre, String clave) async {
     final idSanitizado = idONombre.trim().toUpperCase();
     final nombreOriginalLimpio = idONombre.trim();
     final claveSanitizada = clave.trim();
 
     if (idSanitizado.isEmpty || claveSanitizada.isEmpty) {
+      debugPrint('ControladorAutenticacion.iniciarSesion: ID o clave vacíos.');
       return false;
     }
 
@@ -206,7 +341,10 @@ class ControladorAutenticacion extends ChangeNotifier {
         idBuscado = 'VO-4092';
       }
 
-      final List<Map<String, dynamic>> resultados;
+      // =========================================================================
+      // 1. CONSULTA Y VALIDACIÓN EN SQLITE LOCAL (CERO RED, PRIORIDAD ABSOLUTA)
+      // =========================================================================
+      List<Map<String, dynamic>> resultados = [];
 
       if (_colaboradoresPrueba != null) {
         resultados = _colaboradoresPrueba!
@@ -218,67 +356,79 @@ class ControladorAutenticacion extends ChangeNotifier {
             .map((c) => c.toMap())
             .toList();
       } else {
-        final db = await BaseDeDatos.instancia.database;
-        // Consulta SQL insensible a mayúsculas usando COLLATE NOCASE
-        resultados = await db.rawQuery(
-          'SELECT * FROM colaboradores WHERE id = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR nombre = ? COLLATE NOCASE',
-          [idBuscado, idSanitizado, nombreOriginalLimpio],
-        );
-      }
-
-      if (resultados.isNotEmpty) {
-        final map = resultados.first;
-        final claveAlmacenada = map['clave'] as String;
-        // Salt exacto uniforme en mayúsculas extraído de la base de datos
-        final saltReal = (map['id'] as String).trim().toUpperCase();
-
-        // Motor criptográfico unificado: verificación PBKDF2 con el salt exacto del colaborador
-        final esValida = await ServicioCriptografia.verificarClave(
-          claveIngresada: claveSanitizada,
-          hashAlmacenado: claveAlmacenada,
-          salt: saltReal,
-        );
-
-        if (esValida) {
-          // Si la clave no está en formato PBKDF2 moderno o el salt no estaba en mayúsculas, migrar automáticamente
-          final partes = claveAlmacenada.startsWith('\$pbkdf2\$') ? claveAlmacenada.split('\$') : null;
-          final bool requiereRehash = !claveAlmacenada.startsWith('\$pbkdf2\$') ||
-              (partes != null && partes.length >= 5 && partes[3] != saltReal);
-
-          if (requiereRehash) {
-            final nuevoHash = await hashearClaveKdf(claveSanitizada, saltReal);
-            if (_colaboradoresPrueba == null) {
-              final db = await BaseDeDatos.instancia.database;
-              await db.update(
-                'colaboradores',
-                {'id': saltReal, 'clave': nuevoHash},
-                where: 'id = ? COLLATE NOCASE',
-                whereArgs: [saltReal],
-              );
-            }
-            _usuarioActual = Colaborador.fromMap({
-              ...map,
-              'id': saltReal,
-              'clave': nuevoHash,
-            });
-          } else {
-            _usuarioActual = Colaborador.fromMap({
-              ...map,
-              'id': saltReal,
-            });
-          }
-
-          // Autenticación silenciosa en Supabase Auth si hay conexión y configuración activa (Fase 4)
-          await _intentarAutenticacionSilenciosaNube(claveSanitizada);
-
-          notifyListeners();
-          return true;
+        try {
+          final db = await BaseDeDatos.instancia.database;
+          resultados = await db.rawQuery(
+            'SELECT * FROM colaboradores WHERE id = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR nombre = ? COLLATE NOCASE',
+            [idBuscado, idSanitizado, nombreOriginalLimpio],
+          );
+        } catch (dbError, dbStack) {
+          debugPrint('ControladorAutenticacion: Error consultando SQLite local: $dbError\n$dbStack');
         }
       }
 
-      // Protocolo de Auto-Sanación y Garantía de Acceso para la Dueña del Vivero:
-      // Si la base de datos no fue inicializada aún, o fue migrada de versiones anteriores
-      // sin la cuenta administradora, pero el usuario provee las credenciales maestras autorizadas:
+      // Si el usuario existe en SQLite local y tiene clave registrada
+      if (resultados.isNotEmpty) {
+        final map = resultados.first;
+        final claveAlmacenada = map['clave']?.toString() ?? '';
+
+        if (claveAlmacenada.trim().isNotEmpty) {
+          final saltReal = (map['id']?.toString() ?? idSanitizado).trim().toUpperCase();
+
+          final bool esValida = await ServicioCriptografia.verificarClave(
+            claveIngresada: claveSanitizada,
+            hashAlmacenado: claveAlmacenada,
+            salt: saltReal,
+          );
+
+          if (esValida) {
+            // Verificar si requiere rehash a PBKDF2 moderno
+            final partes = claveAlmacenada.startsWith(r'$pbkdf2$') ? claveAlmacenada.split(r'$') : null;
+            final bool requiereRehash = !claveAlmacenada.startsWith(r'$pbkdf2$') ||
+                (partes != null && partes.length >= 5 && partes[3] != saltReal);
+
+            if (requiereRehash) {
+              final nuevoHash = await hashearClaveKdf(claveSanitizada, saltReal);
+              if (_colaboradoresPrueba == null) {
+                try {
+                  final db = await BaseDeDatos.instancia.database;
+                  await db.update(
+                    'colaboradores',
+                    {'id': saltReal, 'clave': nuevoHash},
+                    where: 'id = ? COLLATE NOCASE',
+                    whereArgs: [saltReal],
+                  );
+                } catch (e) {
+                  debugPrint('ControladorAutenticacion: Aviso al actualizar rehash en SQLite: $e');
+                }
+              }
+              _usuarioActual = Colaborador.fromMap({
+                ...map,
+                'id': saltReal,
+                'clave': nuevoHash,
+              });
+            } else {
+              _usuarioActual = Colaborador.fromMap({
+                ...map,
+                'id': saltReal,
+              });
+            }
+
+            // TAREAS DE RED DESACOPLADAS EN SEGUNDO PLANO (Cero bloqueo offline)
+            _dispararTareasNubeEnSegundoPlano(claveSanitizada);
+
+            notifyListeners();
+            debugPrint('ControladorAutenticacion: Login local exitoso para ${_usuarioActual!.id} (${_usuarioActual!.rol.etiqueta}).');
+            return true;
+          } else {
+            debugPrint('ControladorAutenticacion: Clave incorrecta para usuario local $saltReal.');
+          }
+        }
+      }
+
+      // =========================================================================
+      // 2. PROTOCOLO DE AUTO-SANACIÓN PARA LA CUENTA DUEÑA (VO-4092 / 123456)
+      // =========================================================================
       final bool esIntentoCredencialMaestra =
           (esFormatoAdminVO ||
            nombreOriginalLimpio.toLowerCase() == 'admin vivero' ||
@@ -290,6 +440,7 @@ class ControladorAutenticacion extends ChangeNotifier {
         final nuevoHash = await hashearClaveKdf('123456', 'VO-4092');
         final admin = Colaborador(
           id: 'VO-4092',
+          uuid: uuidDuenoPredeterminado,
           nombre: 'Admin Vivero',
           clave: nuevoHash,
           rol: RolUsuario.duena,
@@ -299,24 +450,125 @@ class ControladorAutenticacion extends ChangeNotifier {
           _colaboradoresPrueba!.removeWhere((c) => c.id.trim().toUpperCase() == 'VO-4092');
           _colaboradoresPrueba!.add(admin);
         } else {
-          final db = await BaseDeDatos.instancia.database;
-          await db.insert(
-            'colaboradores',
-            admin.toMap(),
-            conflictAlgorithm: ConflictAlgorithm.replace,
-          );
+          try {
+            final db = await BaseDeDatos.instancia.database;
+            await db.insert(
+              'colaboradores',
+              admin.toMap(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          } catch (e) {
+            debugPrint('ControladorAutenticacion: Aviso al insertar admin en auto-sanación: $e');
+          }
         }
 
         _usuarioActual = admin;
         await obtenerColaboradores();
-        await _intentarAutenticacionSilenciosaNube(claveSanitizada);
+        _dispararTareasNubeEnSegundoPlano(claveSanitizada);
         notifyListeners();
         return true;
       }
+
+      // =========================================================================
+      // 3. FALLBACK ONLINE EN SUPABASE (SOLO SI NO ESTÁ EN SQLITE O CLAVE FALLÓ)
+      // Si estamos offline, no bloquea ni falla el sistema; se salta de forma segura.
+      // =========================================================================
+      if (_colaboradoresPrueba == null && ServicioSupabase.instancia.estaInicializado) {
+        try {
+          final hayRed = await ServicioConectividad.instancia.tieneConexion().timeout(
+            const Duration(seconds: 2),
+            onTimeout: () => false,
+          );
+
+          if (hayRed) {
+            final client = ServicioSupabase.instancia.client;
+            if (client != null) {
+              List<dynamic> remotos = await client
+                  .from('colaboradores')
+                  .select()
+                  .or('codigo_local.ilike."$idSanitizado",codigo_local.ilike."$idBuscado"')
+                  .limit(1)
+                  .timeout(const Duration(seconds: 4), onTimeout: () => []);
+
+              if (remotos.isEmpty) {
+                remotos = await client
+                    .from('colaboradores')
+                    .select()
+                    .ilike('nombre', nombreOriginalLimpio)
+                    .limit(1)
+                    .timeout(const Duration(seconds: 4), onTimeout: () => []);
+              }
+
+              if (remotos.isNotEmpty) {
+                final Map<String, dynamic> remoto = Map<String, dynamic>.from(remotos.first as Map);
+                final String claveRemota = remoto['clave']?.toString().trim() ?? '';
+
+                if (claveRemota.isNotEmpty) {
+                  final String codigoLocal = (remoto['codigo_local']?.toString().trim().isNotEmpty == true)
+                      ? remoto['codigo_local'].toString().trim().toUpperCase()
+                      : (remoto['id']?.toString().trim().toUpperCase() ?? '');
+                  final String uuid = (codigoLocal == 'VO-4092')
+                      ? uuidDuenoPredeterminado
+                      : (remoto['uuid']?.toString() ?? const Uuid().v4());
+                  final String rolNorm = (remoto['rol']?.toString().toLowerCase().contains('due') == true)
+                      ? 'Dueño'
+                      : 'Empleado';
+
+                  // Guardar inmediatamente en SQLite local conservando id, uuid, clave, rol y activo = 1
+                  final db = await BaseDeDatos.instancia.database;
+                  final registroLocal = {
+                    'id': codigoLocal,
+                    'uuid': uuid,
+                    'nombre': remoto['nombre']?.toString().trim() ?? '',
+                    'clave': claveRemota,
+                    'rol': rolNorm,
+                    'activo': (remoto['activo'] == false || remoto['activo'] == 0) ? 0 : 1,
+                    'auth_user_id': remoto['auth_user_id']?.toString(),
+                    'email': remoto['email']?.toString(),
+                    'is_synced': 1,
+                    'sync_estado': 'sincronizado',
+                    'created_at': remoto['created_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+                    'updated_at': remoto['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+                  };
+
+                  await db.insert(
+                    'colaboradores',
+                    registroLocal,
+                    conflictAlgorithm: ConflictAlgorithm.replace,
+                  );
+
+                  await obtenerColaboradores();
+                  debugPrint('ControladorAutenticacion: Colaborador $codigoLocal guardado en SQLite desde Supabase Cloud.');
+
+                  // Validar clave PBKDF2 del usuario recuperado de la nube
+                  final saltRemoto = codigoLocal;
+                  final esValidaRemota = await ServicioCriptografia.verificarClave(
+                    claveIngresada: claveSanitizada,
+                    hashAlmacenado: claveRemota,
+                    salt: saltRemoto,
+                  );
+
+                  if (esValidaRemota) {
+                    _usuarioActual = Colaborador.fromMap(registroLocal);
+                    _dispararTareasNubeEnSegundoPlano(claveSanitizada);
+                    notifyListeners();
+                    return true;
+                  } else {
+                    debugPrint('ControladorAutenticacion: Clave no coincide con hash remoto para $codigoLocal.');
+                  }
+                }
+              }
+            }
+          }
+        } catch (eFallback) {
+          debugPrint('ControladorAutenticacion: Aviso en fallback a la nube (ignorado en offline): $eFallback');
+        }
+      }
     } catch (e, stackTrace) {
-      debugPrint('Error en iniciarSesion: $e\n$stackTrace');
+      debugPrint('ControladorAutenticacion: Error crítico en iniciarSesion: $e\n$stackTrace');
     }
 
+    debugPrint('ControladorAutenticacion.iniciarSesion: No se pudo autenticar a $idSanitizado.');
     return false;
   }
 
@@ -383,14 +635,15 @@ class ControladorAutenticacion extends ChangeNotifier {
 
       if (resultados.isNotEmpty) {
         _usuarioActual = Colaborador.fromMap(resultados.first);
-        ServicioAutenticacionSupabase.instancia.restaurarSesion().then((restaurada) {
-          if (restaurada) {
-            ServicioRealtime.instancia.iniciarEscucha();
-          }
-        }).catchError((e) {
+        ServicioAutenticacionSupabase.instancia.restaurarSesion().catchError((e) {
           debugPrint('Aviso al restaurar sesión Supabase por ID: $e');
           return false;
         });
+        if (ServicioSupabase.instancia.estaInicializado) {
+          ServicioRealtime.instancia.iniciarEscucha().catchError((e) {
+            debugPrint('Aviso al iniciar Realtime tras login por ID: $e');
+          });
+        }
         notifyListeners();
         return true;
       }
@@ -499,6 +752,7 @@ class ControladorAutenticacion extends ChangeNotifier {
     }
 
     await obtenerColaboradores();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   /// Elimina un colaborador del sistema en SQLite.
@@ -536,6 +790,8 @@ class ControladorAutenticacion extends ChangeNotifier {
 
     if (eliminados > 0) {
       await obtenerColaboradores();
+      // Disparar sincronización inmediata a Supabase en segundo plano
+      SyncService.instancia.pushLocalChanges().ignore();
       return true;
     }
     return false;
@@ -616,13 +872,31 @@ class ControladorAutenticacion extends ChangeNotifier {
             email: _usuarioActual!.emailAutenticacion,
           );
         }
-        // Iniciar escucha reactiva Realtime multi-dispositivo (Fase 4b)
+      }
+    } catch (e) {
+      debugPrint('Aviso en login silencioso Supabase: $e');
+    } finally {
+      // FASE 3: Iniciar escucha reactiva Realtime multi-dispositivo sin depender de Supabase Auth
+      if (ServicioSupabase.instancia.estaInicializado) {
         ServicioRealtime.instancia.iniciarEscucha().catchError((e) {
           debugPrint('Aviso al iniciar Realtime tras login: $e');
         });
       }
-    } catch (e) {
-      debugPrint('Aviso en login silencioso Supabase: $e');
+      try {
+        SyncService.instancia.pushLocalChanges().ignore();
+      } catch (_) {}
     }
+  }
+
+  /// Dispara las tareas de red (Supabase Auth, Realtime y Sync) en segundo plano puro (unawaited),
+  /// evitando cualquier bloqueo o excepción en el flujo de login offline.
+  void _dispararTareasNubeEnSegundoPlano(String clavePlana) {
+    unawaited(() async {
+      try {
+        await _intentarAutenticacionSilenciosaNube(clavePlana);
+      } catch (e) {
+        debugPrint('ControladorAutenticacion: Aviso en tareas de fondo post-login: $e');
+      }
+    }());
   }
 }

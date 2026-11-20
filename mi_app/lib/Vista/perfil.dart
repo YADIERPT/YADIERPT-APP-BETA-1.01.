@@ -349,32 +349,28 @@ class _PerfilVistaState extends State<PerfilVista> {
                   ),
                 ),
               ),
-              RoleGuard.soloDueno(
-                rolActual: usuario?.rol,
-                modo: RoleGuardMode.ocultar,
-                child: _buildListTile(
-                  Icons.cloud_sync_outlined,
-                  'Sincronización y Respaldo',
-                  'Estado en la nube, sincronizar ahora y outbox',
-                  iconBgColor: AppColors.subtleGreen,
-                  iconColor: AppColors.brightGreen,
-                  onTap: () {
-                    ControladorSincronizacion? ctrlSync;
-                    try {
-                      ctrlSync = context.read<ControladorSincronizacion>();
-                    } catch (_) {}
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => SincronizacionVista(
-                          controladorSincronizacion: ctrlSync,
-                        ),
+              _buildListTile(
+                Icons.cloud_sync_outlined,
+                'Sincronización y Respaldo',
+                'Comprobar conexión y respaldar ahora',
+                iconBgColor: AppColors.subtleGreen,
+                iconColor: AppColors.brightGreen,
+                onTap: () {
+                  ControladorSincronizacion? ctrlSync;
+                  try {
+                    ctrlSync = context.read<ControladorSincronizacion>();
+                  } catch (_) {}
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SincronizacionVista(
+                        controladorSincronizacion: ctrlSync,
                       ),
-                    ).then((_) {
-                      if (mounted) setState(() {});
-                    });
-                  },
-                ),
+                    ),
+                  ).then((_) {
+                    if (mounted) setState(() {});
+                  });
+                },
               ),
               _buildListTile(
                 Icons.account_balance_wallet_outlined,

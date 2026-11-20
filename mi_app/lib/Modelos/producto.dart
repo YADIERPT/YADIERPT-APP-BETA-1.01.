@@ -66,14 +66,24 @@ class Producto {
 
   factory Producto.fromMap(Map<String, dynamic> map) {
     return Producto(
-      id: map['id'],
+      id: map['id']?.toString() ?? map['uuid']?.toString() ?? const Uuid().v4(),
       uuid: map['uuid']?.toString(),
-      nombre: map['nombre'],
-      notas: map['notas'] ?? '',
-      precioVenta: (map['precioVenta'] as num).toDouble(),
-      costo: (map['costo'] as num).toDouble(),
-      cantidadEnInventario: (map['cantidadEnInventario'] as num).toInt(),
-      umbralStockCritico: (map['umbralStockCritico'] as num?)?.toInt() ?? 5,
+      nombre: map['nombre']?.toString() ?? 'Producto sin nombre',
+      notas: map['notas']?.toString() ?? '',
+      precioVenta: (map['precioVenta'] as num?)?.toDouble() ??
+          (map['precio_venta'] as num?)?.toDouble() ??
+          (map['precio'] as num?)?.toDouble() ??
+          0.0,
+      costo: (map['costo'] as num?)?.toDouble() ??
+          (map['costo_unitario'] as num?)?.toDouble() ??
+          0.0,
+      cantidadEnInventario: (map['cantidadEnInventario'] as num?)?.toInt() ??
+          (map['stock'] as num?)?.toInt() ??
+          (map['cantidad'] as num?)?.toInt() ??
+          0,
+      umbralStockCritico: (map['umbralStockCritico'] as num?)?.toInt() ??
+          (map['umbral_stock_critico'] as num?)?.toInt() ??
+          5,
       tipo: (map['tipo']?.toString().toLowerCase() == 'articulo')
           ? 'articulo'
           : 'planta',

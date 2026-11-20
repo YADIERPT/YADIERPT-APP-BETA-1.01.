@@ -24,7 +24,6 @@ import 'Controladores/controlador_sincronizacion.dart';
 import 'Servicios/servicio_supabase.dart';
 import 'Servicios/servicio_realtime.dart';
 import 'IA/Controladores/controlador_ia_compras.dart';
-import 'Modelos/producto.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,6 +43,13 @@ void main() async {
   // Instanciación de servicios y controladores principales
   final secureStorage = SecureStorageService.instancia;
   final baseDeDatos = BaseDeDatos.instancia;
+
+  // Inicialización explícita y completa de la base de datos SQLite antes de lógica de negocio
+  try {
+    await baseDeDatos.database;
+  } catch (e, stack) {
+    debugPrint('Error al inicializar BaseDeDatos en arranque: $e\n$stack');
+  }
 
   final controladorInventario = ControladorInventario();
   final controladorFinanzas = ControladorFinanzas();
@@ -100,32 +106,6 @@ void main() async {
     await ThemeManager.instance.inicializar();
     await MotorFeedback.precargar();
     unawaited(MotorFeedback.reproducirStartupUnaVez());
-    if (controladorInventario.productos.isEmpty) {
-      final monstera = Producto(
-        id: 'BOT-012',
-        nombre: 'Monstera Deliciosa',
-        notas: 'Luz tamiz',
-        precioVenta: 28.00,
-        costo: 10.00,
-        cantidadEnInventario: 14,
-        tipo: 'planta',
-        imagenes: [
-          'assets/images/planta_default.png',
-        ],
-      );
-      final maceta = Producto(
-        id: 'ART-001',
-        nombre: 'Maceta Cerámica Blanca 15cm',
-        notas: 'Maceta con drenaje y plato',
-        precioVenta: 18.00,
-        costo: 8.00,
-        cantidadEnInventario: 20,
-        tipo: 'articulo',
-        imagenes: [],
-      );
-      await controladorInventario.agregarProducto(monstera);
-      await controladorInventario.agregarProducto(maceta);
-    }
   } catch (e, stack) {
     debugPrint('Aviso de inicialización offline: $e\n$stack');
   }

@@ -37,6 +37,13 @@ class _LoginVistaState extends State<LoginVista> {
   void initState() {
     super.initState();
     _cargarUltimoUsuario();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context
+            .read<ControladorAutenticacion>()
+            .sincronizarColaboradoresDesdeNubeSilencioso();
+      }
+    });
   }
 
   Future<void> _cargarUltimoUsuario() async {
@@ -63,13 +70,18 @@ class _LoginVistaState extends State<LoginVista> {
   }
 
   Future<void> _iniciarSesion() async {
+    final authCtrl = context.read<ControladorAutenticacion>();
+    if (!authCtrl.baseDatosLista) {
+      await authCtrl.cargarUsuariosPorDefecto();
+    }
+
     setState(() {
       _isLoading = true;
     });
 
     final id = _usuarioController.text.trim();
     final clave = _claveController.text.trim();
-    final exito = await context.read<ControladorAutenticacion>().iniciarSesion(
+    final exito = await authCtrl.iniciarSesion(
       id,
       clave,
     );
@@ -157,11 +169,15 @@ class _LoginVistaState extends State<LoginVista> {
       return;
     }
 
+    final authCtrl = context.read<ControladorAutenticacion>();
+    if (!authCtrl.baseDatosLista) {
+      await authCtrl.cargarUsuariosPorDefecto();
+    }
+
     setState(() => _isLoading = true);
     final String? usuarioId = await bioCtrl.autenticarAcceso();
 
     if (usuarioId != null) {
-      final authCtrl = context.read<ControladorAutenticacion>();
       final tokenDesafio = authCtrl.generarTokenDesafioBiometrico(usuarioId);
       final bool exito = await authCtrl.iniciarSesionPorId(
         id: usuarioId,
@@ -409,7 +425,9 @@ class _LoginVistaState extends State<LoginVista> {
             width: double.infinity,
             height: 50,
             child: ElevatedButton(
-              onPressed: _isLoading || _isSuccess ? null : _iniciarSesion,
+              onPressed: _isLoading || _isSuccess || !context.watch<ControladorAutenticacion>().baseDatosLista
+                  ? null
+                  : _iniciarSesion,
               style: ElevatedButton.styleFrom(
                 backgroundColor: _colors.primary,
                 disabledBackgroundColor:
@@ -475,6 +493,31 @@ class _LoginVistaState extends State<LoginVista> {
   }
 
   Widget _buildButtonContent() {
+    final bool dbLista = context.watch<ControladorAutenticacion>().baseDatosLista;
+    if (!dbLista) {
+      return Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: const [
+          SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+              color: Colors.white,
+              strokeWidth: 2,
+            ),
+          ),
+          SizedBox(width: 8),
+          Text(
+            'Iniciando sistema...',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      );
+    }
     if (_isLoading) {
       return Row(
         mainAxisAlignment: MainAxisAlignment.center,

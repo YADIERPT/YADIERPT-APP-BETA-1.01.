@@ -16,6 +16,7 @@ import '../IA/Controladores/controlador_ia_compras.dart';
 import '../Modelos/producto.dart';
 import '../Servicios/motor_feedback.dart';
 import '../Servicios/sync_service.dart';
+import '../Servicios/servicio_conectividad.dart';
 import '../Tema/app_theme.dart';
 import '../Utilidades/debouncer.dart';
 
@@ -198,26 +199,51 @@ class _InventarioVistaState extends State<InventarioVista> {
           ),
         );
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Row(
-              children: [
-                Icon(Icons.cloud_off_rounded, color: Colors.white, size: 20),
-                SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Trabajando sin conexión (Offline)',
-                    style: TextStyle(fontWeight: FontWeight.w500),
+        final bool hayConexion = await ServicioConectividad.instancia.tieneConexion();
+        if (!mounted) return;
+        if (!hayConexion) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Row(
+                children: [
+                  Icon(Icons.cloud_off_rounded, color: Colors.white, size: 20),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Trabajando sin conexión (Offline)',
+                      style: TextStyle(fontWeight: FontWeight.w500),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
+              backgroundColor: const Color(0xFFEF6C00),
+              behavior: SnackBarBehavior.floating,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              duration: const Duration(seconds: 3),
             ),
-            backgroundColor: const Color(0xFFEF6C00),
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            duration: const Duration(seconds: 3),
-          ),
-        );
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Row(
+                children: [
+                  Icon(Icons.sync_problem_rounded, color: Colors.white, size: 20),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Sincronización pendiente: cambios guardados en el dispositivo',
+                      style: TextStyle(fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                ],
+              ),
+              backgroundColor: const Color(0xFF0288D1),
+              behavior: SnackBarBehavior.floating,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
       }
   }
 

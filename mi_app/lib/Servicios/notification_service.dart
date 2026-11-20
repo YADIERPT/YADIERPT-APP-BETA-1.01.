@@ -105,7 +105,7 @@ class NotificationService {
       );
 
       await _localNotifications.initialize(
-        settings: initSettings,
+        initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse response) {
           if (response.payload != null && response.payload!.isNotEmpty) {
             try {
@@ -283,10 +283,10 @@ class NotificationService {
 
     try {
       await _localNotifications.show(
-        id: id,
-        title: titulo,
-        body: cuerpo,
-        notificationDetails: notificationDetails,
+        id,
+        titulo,
+        cuerpo,
+        notificationDetails,
         payload: payload,
       );
     } catch (e) {

@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 
 import '../Modelos/producto.dart';
 import '../Modelos/movimiento_inventario.dart';
 import '../BaseDatos/base_datos.dart';
+import '../Servicios/sync_service.dart';
 
 /// Controlador reactivo de inventario para Planteapp.
 ///
@@ -110,69 +112,76 @@ class ControladorInventario extends ChangeNotifier {
     await cargarProductos();
   }
 
-  /// Agrega un nuevo producto desacoplando la persistencia pesada en SQLite
-  /// de la animación visual del hilo principal (UI Thread).
-  ///
-  /// Primero actualiza el estado visual mínimo necesario en memoria y notifica
-  /// a la UI para renderizado inmediato a 60/120 FPS sin frame drops.
-  /// Luego delega la escritura real en SQLite mediante una microtarea (`Future.microtask()`).
+  /// Agrega un nuevo producto persistiendo de forma robusta e inmediata en SQLite
+  /// y notificando a los listeners para actualización instantánea de la UI.
   Future<void> agregarProducto(Producto nuevoProducto) async {
     if (_productos.any((p) => p.id == nuevoProducto.id)) {
       throw Exception('El producto con este ID ya existe.');
     }
 
-    // 1. Actualización inmediata del estado visual en memoria (Optimistic UI)
-    _productos.add(nuevoProducto);
-    ordenarProductosJerarquico(_productos);
-    notifyListeners();
+    try {
+      final db = await BaseDeDatos.instancia.database;
 
-    // 2. Microtareas: delega la inserción real en SQLite usando Future.microtask()
-    // para que se ejecute después de que el frame de la animación visual haya terminado de pintarse.
-    final completer = Completer<void>();
-    Future.microtask(() async {
-      try {
-        final db = await BaseDeDatos.instancia.database;
+      // Sanitización ultra-defensiva para asegurar campos no nulos y requeridos
+      final String uuidValido = (nuevoProducto.uuid.isNotEmpty)
+          ? nuevoProducto.uuid
+          : const Uuid().v4();
+      nuevoProducto.uuid = uuidValido;
+      nuevoProducto.activo = true;
+      nuevoProducto.isSynced = false;
+      nuevoProducto.syncEstado = 'pendiente';
 
-        // Verificar si el registro ya existe en SQLite (ej. borrado lógicamente con anterioridad)
-        final coincidentes = await db.query(
-          'productos',
-          where: 'id = ?',
-          whereArgs: [nuevoProducto.id],
-        );
+      final mapaProducto = nuevoProducto.toMap();
+      mapaProducto['uuid'] = uuidValido;
+      mapaProducto['precioVenta'] = nuevoProducto.precioVenta;
+      mapaProducto['costo'] = nuevoProducto.costo;
+      mapaProducto['cantidadEnInventario'] = nuevoProducto.cantidadEnInventario;
+      mapaProducto['activo'] = 1;
+      mapaProducto['is_synced'] = 0;
+      mapaProducto['sync_estado'] = 'pendiente';
 
-        await db.transaction((txn) async {
-          if (coincidentes.isNotEmpty) {
-            // Reactivar el producto existente y actualizar sus datos
-            nuevoProducto.activo = true;
-            await txn.update(
-              'productos',
-              nuevoProducto.toMap(),
-              where: 'id = ?',
-              whereArgs: [nuevoProducto.id],
+      final coincidentes = await db.query(
+        'productos',
+        where: 'id = ? OR uuid = ?',
+        whereArgs: [nuevoProducto.id, uuidValido],
+      );
+
+      await db.transaction((txn) async {
+        if (coincidentes.isNotEmpty) {
+          await txn.update(
+            'productos',
+            mapaProducto,
+            where: 'id = ? OR uuid = ?',
+            whereArgs: [nuevoProducto.id, uuidValido],
+          );
+        } else {
+          await txn.insert('productos', mapaProducto);
+          if (nuevoProducto.cantidadEnInventario > 0) {
+            final mov = MovimientoInventario(
+              productoUuid: uuidValido,
+              tipo: TipoMovimientoInventario.ajuste,
+              cantidad: nuevoProducto.cantidadEnInventario,
+              motivo: 'Inventario inicial',
             );
-          } else {
-            await txn.insert('productos', nuevoProducto.toMap());
-            if (nuevoProducto.cantidadEnInventario > 0) {
-              final mov = MovimientoInventario(
-                productoUuid: nuevoProducto.uuid,
-                tipo: TipoMovimientoInventario.ajuste,
-                cantidad: nuevoProducto.cantidadEnInventario,
-                motivo: 'Inventario inicial',
-              );
-              await txn.insert('movimientos_inventario', mov.toMap());
-            }
+            await txn.insert('movimientos_inventario', mov.toMap());
           }
-        });
-        completer.complete();
-      } catch (e) {
-        // En caso de fallo transaccional en SQLite, revertir el estado en memoria
-        _productos.removeWhere((p) => p.id == nuevoProducto.id);
-        notifyListeners();
-        completer.completeError(e);
-      }
-    });
+        }
+      });
 
-    return completer.future;
+      // Actualizar estado en memoria inmediatamente
+      _productos.removeWhere((p) => p.id == nuevoProducto.id || p.uuid == uuidValido);
+      _productos.add(nuevoProducto);
+      ordenarProductosJerarquico(_productos);
+      notifyListeners();
+
+      // Disparar sincronización en segundo plano hacia Supabase
+      SyncService.instancia.pushLocalChanges().ignore();
+    } catch (e, stack) {
+      debugPrint('ControladorInventario.agregarProducto: Error crítico al guardar en SQLite: $e\n$stack');
+      _productos.removeWhere((p) => p.id == nuevoProducto.id);
+      notifyListeners();
+      rethrow;
+    }
   }
 
   /// Deshabilita un producto (Soft Delete) ejecutando `UPDATE productos SET activo = 0 WHERE id = ?`.
@@ -206,6 +215,7 @@ class ControladorInventario extends ChangeNotifier {
       }
     }
     notifyListeners();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   /// Restaura un producto deshabilitado ejecutando `UPDATE productos SET activo = 1 WHERE id = ?`.
@@ -244,6 +254,7 @@ class ControladorInventario extends ChangeNotifier {
       return;
     }
     notifyListeners();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   /// Realiza el borrado lógico (Tombstone) de un producto para arquitectura Offline-First.
@@ -271,6 +282,7 @@ class ControladorInventario extends ChangeNotifier {
 
     _productos.removeWhere((p) => p.id == idParam);
     notifyListeners();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   /// Alias de retrocompatibilidad con llamadas preexistentes que ejecutan el borrado lógico (Soft Delete).
@@ -300,6 +312,7 @@ class ControladorInventario extends ChangeNotifier {
         await txn.insert('movimientos_inventario', mov.toMap());
       });
       notifyListeners();
+      SyncService.instancia.pushLocalChanges().ignore();
     } else {
       throw Exception('Producto no encontrado');
     }
@@ -385,6 +398,7 @@ class ControladorInventario extends ChangeNotifier {
         }
       });
       notifyListeners();
+      SyncService.instancia.pushLocalChanges().ignore();
     } else {
       throw Exception('Producto no encontrado');
     }
@@ -434,6 +448,7 @@ class ControladorInventario extends ChangeNotifier {
         }
       });
       notifyListeners();
+      SyncService.instancia.pushLocalChanges().ignore();
     } else {
       throw Exception('Producto no encontrado');
     }
@@ -448,6 +463,7 @@ class ControladorInventario extends ChangeNotifier {
       whereArgs: [producto.id],
     );
     notifyListeners();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   List<Producto> buscarProductos(String consulta) {

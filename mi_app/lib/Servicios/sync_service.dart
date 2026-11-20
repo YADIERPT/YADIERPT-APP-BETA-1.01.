@@ -97,12 +97,14 @@ class _TablaSyncConfig {
   final String nombreLocal;
   final String nombreRemoto;
   final String campoId;
+  final String? onConflict;
   final Map<String, dynamic> Function(Map<String, dynamic> local)? transformadorPush;
 
   const _TablaSyncConfig({
     required this.nombreLocal,
     required this.nombreRemoto,
     this.campoId = 'id',
+    this.onConflict,
     this.transformadorPush,
   });
 }
@@ -137,12 +139,14 @@ class SyncService {
       nombreLocal: 'colaboradores',
       nombreRemoto: 'colaboradores',
       campoId: 'id',
+      onConflict: 'codigo_local',
       transformadorPush: _mapearColaboradorASupabase,
     ),
     _TablaSyncConfig(
       nombreLocal: 'productos',
       nombreRemoto: 'productos',
       campoId: 'id',
+      onConflict: 'uuid',
       transformadorPush: _mapearProductoASupabase,
     ),
     _TablaSyncConfig(
@@ -339,9 +343,15 @@ class SyncService {
             if (upsertHandlerOverride != null) {
               await upsertHandlerOverride(config.nombreRemoto, lotePayloads);
             } else {
-              await client!
-                  .from(config.nombreRemoto)
-                  .upsert(lotePayloads);
+              if (config.onConflict != null) {
+                await client!
+                    .from(config.nombreRemoto)
+                    .upsert(lotePayloads, onConflict: config.onConflict);
+              } else {
+                await client!
+                    .from(config.nombreRemoto)
+                    .upsert(lotePayloads);
+              }
             }
 
             // 7. ¡CRÍTICO! Solo si Supabase responde exitosamente, marcar is_synced = 1 en SQLite
@@ -980,15 +990,39 @@ class SyncService {
       imagenesStr = thumbUrl;
     }
 
+    final numPrecioRemoto = remoto['precio_venta'] ?? remoto['precioVenta'] ?? remoto['precio'] ?? 0.0;
+    final double precioVentaLocal = (numPrecioRemoto is num)
+        ? numPrecioRemoto.toDouble()
+        : (double.tryParse(numPrecioRemoto.toString()) ?? 0.0);
+
+    final numCostoRemoto = remoto['costo'] ?? remoto['costo_unitario'] ?? 0.0;
+    final double costoLocal = (numCostoRemoto is num)
+        ? numCostoRemoto.toDouble()
+        : (double.tryParse(numCostoRemoto.toString()) ?? 0.0);
+
+    final numStockRemoto = remoto['stock'] ?? remoto['cantidadEnInventario'] ?? 0;
+    final int stockLocal = (numStockRemoto is num)
+        ? numStockRemoto.toInt()
+        : (int.tryParse(numStockRemoto.toString()) ?? 0);
+
+    final numUmbralRemoto = remoto['umbral_stock_critico'] ?? remoto['umbralStockCritico'] ?? 5;
+    final int umbralLocal = (numUmbralRemoto is num)
+        ? numUmbralRemoto.toInt()
+        : (int.tryParse(numUmbralRemoto.toString()) ?? 5);
+
+    final String nombreRemoto = (remoto['nombre']?.toString().trim().isNotEmpty == true)
+        ? remoto['nombre'].toString().trim()
+        : 'Producto sin nombre';
+
     return {
       'id': idLocal,
       'uuid': uuid,
-      'nombre': remoto['nombre']?.toString() ?? '',
+      'nombre': nombreRemoto,
       'notas': remoto['notas_botanicas']?.toString() ?? remoto['notas']?.toString() ?? '',
-      'precioVenta': (remoto['precio_venta'] ?? remoto['precioVenta'] as num?)?.toDouble() ?? 0.0,
-      'costo': (remoto['costo'] as num?)?.toDouble() ?? 0.0,
-      'cantidadEnInventario': (remoto['stock'] ?? remoto['cantidadEnInventario'] as num?)?.toInt() ?? 0,
-      'umbralStockCritico': (remoto['umbral_stock_critico'] ?? remoto['umbralStockCritico'] as num?)?.toInt() ?? 5,
+      'precioVenta': precioVentaLocal,
+      'costo': costoLocal,
+      'cantidadEnInventario': stockLocal,
+      'umbralStockCritico': umbralLocal,
       'tipo': remoto['tipo']?.toString() ?? 'planta',
       'imagenes': imagenesStr,
       'activo': (remoto['activo'] == true || remoto['activo'] == 1) && remoto['deleted_at'] == null ? 1 : 0,
@@ -1080,14 +1114,24 @@ class SyncService {
     Map<String, dynamic> remoto,
     DatabaseExecutor txn,
   ) async {
-    final String uuid = remoto['uuid']?.toString() ?? remoto['id']?.toString() ?? const Uuid().v4();
-    String idLocal = remoto['codigo_local']?.toString() ?? remoto['id']?.toString() ?? uuid;
+    String idLocal = remoto['codigo_local']?.toString() ?? remoto['id']?.toString() ?? '';
+    final bool esAdminVO = idLocal.trim().toUpperCase() == 'VO-4092' ||
+        remoto['codigo_local']?.toString().trim().toUpperCase() == 'VO-4092';
+    if (esAdminVO) {
+      idLocal = 'VO-4092';
+    } else if (idLocal.isEmpty) {
+      idLocal = remoto['uuid']?.toString() ?? const Uuid().v4();
+    }
+
+    final String uuid = esAdminVO
+        ? '00000000-0000-4000-8000-000000000001'
+        : (remoto['uuid']?.toString() ?? remoto['id']?.toString() ?? const Uuid().v4());
     String clave = remoto['clave']?.toString() ?? '';
 
     final existente = await txn.query(
       'colaboradores',
-      where: 'uuid = ?',
-      whereArgs: [uuid],
+      where: 'uuid = ? OR id = ?',
+      whereArgs: [uuid, idLocal],
       limit: 1,
     );
     if (existente.isNotEmpty) {
@@ -1280,16 +1324,45 @@ class SyncService {
   // ===========================================================================
 
   static Map<String, dynamic> _mapearProductoASupabase(Map<String, dynamic> local) {
+    // Extracción ultra-defensiva de precio_venta para evitar error 23502 (NOT NULL constraint)
+    final numPrecio = local['precioVenta'] ?? local['precio_venta'] ?? local['precio'] ?? 0.0;
+    final double precioVentaFinal = (numPrecio is num)
+        ? numPrecio.toDouble()
+        : (double.tryParse(numPrecio.toString()) ?? 0.0);
+
+    // Extracción defensiva de costo
+    final numCosto = local['costo'] ?? local['costo_unitario'] ?? local['precioCompra'] ?? 0.0;
+    final double costoFinal = (numCosto is num)
+        ? numCosto.toDouble()
+        : (double.tryParse(numCosto.toString()) ?? 0.0);
+
+    // Extracción defensiva de stock
+    final numStock = local['cantidadEnInventario'] ?? local['stock'] ?? local['cantidad'] ?? local['existencias'] ?? 0;
+    final int stockFinal = (numStock is num)
+        ? numStock.toInt()
+        : (int.tryParse(numStock.toString()) ?? 0);
+
+    // Extracción defensiva de umbral de stock crítico
+    final numUmbral = local['umbralStockCritico'] ?? local['umbral_stock_critico'] ?? 5;
+    final int umbralFinal = (numUmbral is num)
+        ? numUmbral.toInt()
+        : (int.tryParse(numUmbral.toString()) ?? 5);
+
+    // Extracción defensiva de nombre
+    final String nombreFinal = (local['nombre']?.toString().trim().isNotEmpty == true)
+        ? local['nombre'].toString().trim()
+        : 'Producto sin nombre';
+
     return {
       'uuid': local['uuid'] ?? local['id'],
       'codigo_local': local['id'],
-      'nombre': local['nombre'],
-      'tipo': local['tipo'] ?? 'planta',
-      'notas_botanicas': local['notas'] ?? '',
-      'precio_venta': local['precioVenta'],
-      'costo': local['costo'],
-      'stock': local['cantidadEnInventario'] ?? 0,
-      'umbral_stock_critico': local['umbralStockCritico'] ?? 5,
+      'nombre': nombreFinal,
+      'tipo': local['tipo']?.toString().toLowerCase() ?? 'planta',
+      'notas_botanicas': local['notas'] ?? local['notas_botanicas'] ?? '',
+      'precio_venta': precioVentaFinal,
+      'costo': costoFinal,
+      'stock': stockFinal,
+      'umbral_stock_critico': umbralFinal,
       'activo': local['activo'] == 1 || local['activo'] == true,
       'imagen_url': local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
           ? local['imagenes'].toString().split(',').first
@@ -1344,10 +1417,15 @@ class SyncService {
     final String rolNorm = local['rol']?.toString().toLowerCase().contains('due') == true
         ? 'dueno'
         : 'empleado';
+    final String codigoLocal = local['id']?.toString() ?? '';
+    final String uuid = (codigoLocal.trim().toUpperCase() == 'VO-4092')
+        ? '00000000-0000-4000-8000-000000000001'
+        : (local['uuid']?.toString() ?? (local['id']?.toString() ?? const Uuid().v4()));
     return {
-      'uuid': local['uuid'] ?? local['id'],
-      'codigo_local': local['id'],
+      'uuid': uuid,
+      'codigo_local': codigoLocal,
       'nombre': local['nombre'],
+      'clave': local['clave'],
       'rol': rolNorm,
       'auth_user_id': local['auth_user_id'],
       'activo': local['activo'] == null || local['activo'] == 1,

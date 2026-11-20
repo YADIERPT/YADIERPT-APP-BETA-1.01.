@@ -155,9 +155,14 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
           _mostrarToast('Producto agregado exitosamente');
         }
       } catch (e) {
+        debugPrint('NuevoLoteVista: Error al guardar producto: $e');
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('Error: $e')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Error al guardar el producto: $e'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
         }
       }
     }

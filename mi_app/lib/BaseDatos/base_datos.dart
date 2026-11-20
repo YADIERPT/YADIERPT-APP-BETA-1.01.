@@ -81,10 +81,11 @@ class BaseDeDatos {
       }
     }
 
-    // Asegurar columnas de Supabase Auth en colaboradores (Fase 4)
+    // Asegurar columnas de Supabase Auth y estado en colaboradores (Fase 4)
     try {
       await _agregarColumnaSiNoExiste(dbInstancia, 'colaboradores', 'auth_user_id', 'TEXT');
       await _agregarColumnaSiNoExiste(dbInstancia, 'colaboradores', 'email', 'TEXT');
+      await _agregarColumnaSiNoExiste(dbInstancia, 'colaboradores', 'activo', 'INTEGER NOT NULL DEFAULT 1');
 
       // Asegurar columnas Offline-First en todas las tablas sincronizables
       final tablasSincronizables = [
@@ -516,14 +517,14 @@ class BaseDeDatos {
           dispositivo_id TEXT NOT NULL,
           ultimo_pull_por_tabla TEXT NOT NULL DEFAULT '{}',
           ultima_sync_exitosa TEXT,
-          sync_habilitada INTEGER NOT NULL DEFAULT 0
+          sync_habilitada INTEGER NOT NULL DEFAULT 1
         )
       ''');
 
       final String dispositivoId = const Uuid().v4();
       await db.execute('''
         INSERT OR IGNORE INTO config_sync (id, dispositivo_id, ultimo_pull_por_tabla, sync_habilitada)
-        VALUES (1, ?, '{}', 0)
+        VALUES (1, ?, '{}', 1)
       ''', [dispositivoId]);
 
       // 3. Agregar columnas de sincronización y UUIDs a las 6 tablas existentes
@@ -870,6 +871,7 @@ class BaseDeDatos {
         nombre TEXT NOT NULL,
         clave TEXT NOT NULL,
         rol TEXT NOT NULL,
+        activo INTEGER NOT NULL DEFAULT 1,
         auth_user_id TEXT,
         email TEXT,
         is_synced INTEGER NOT NULL DEFAULT 0,
@@ -1155,14 +1157,14 @@ class BaseDeDatos {
         dispositivo_id TEXT NOT NULL,
         ultimo_pull_por_tabla TEXT NOT NULL DEFAULT '{}',
         ultima_sync_exitosa TEXT,
-        sync_habilitada INTEGER NOT NULL DEFAULT 0
+        sync_habilitada INTEGER NOT NULL DEFAULT 1
       )
     ''');
 
     final String dispositivoId = const Uuid().v4();
     await db.execute('''
       INSERT OR IGNORE INTO config_sync (id, dispositivo_id, ultimo_pull_por_tabla, sync_habilitada)
-      VALUES (1, ?, '{}', 0)
+      VALUES (1, ?, '{}', 1)
     ''', [dispositivoId]);
 
     // Índices de alto rendimiento para acelerar consultas y ordenamientos frecuentes
@@ -1288,7 +1290,7 @@ class BaseDeDatos {
         'id': 1,
         'dispositivo_id': nuevoId,
         'ultimo_pull_por_tabla': '{}',
-        'sync_habilitada': 0,
+        'sync_habilitada': 1,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );

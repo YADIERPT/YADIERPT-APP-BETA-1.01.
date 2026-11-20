@@ -4,7 +4,6 @@ import 'package:sqflite/sqflite.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../BaseDatos/base_datos.dart';
-import '../Constantes/limites.dart';
 import 'servicio_supabase.dart';
 import 'servicio_conectividad.dart';
 import 'servicio_autenticacion_supabase.dart';
@@ -365,8 +364,6 @@ class ServicioSincronizacion {
 
         await db.transaction((txn) async {
           for (final reg in registrosRemotos) {
-            if (reg is! Map<String, dynamic>) continue;
-
             final String uuid = reg['uuid']?.toString() ?? '';
             if (uuid.isEmpty) continue;
 
@@ -528,16 +525,36 @@ class ServicioSincronizacion {
   ) {
     switch (tabla) {
       case 'productos':
+        final numPrecio = local['precioVenta'] ?? local['precio_venta'] ?? local['precio'] ?? 0.0;
+        final double precioVentaFinal = (numPrecio is num)
+            ? numPrecio.toDouble()
+            : (double.tryParse(numPrecio.toString()) ?? 0.0);
+        final numCosto = local['costo'] ?? local['costo_unitario'] ?? local['precioCompra'] ?? 0.0;
+        final double costoFinal = (numCosto is num)
+            ? numCosto.toDouble()
+            : (double.tryParse(numCosto.toString()) ?? 0.0);
+        final numStock = local['cantidadEnInventario'] ?? local['stock'] ?? local['cantidad'] ?? 0;
+        final int stockFinal = (numStock is num)
+            ? numStock.toInt()
+            : (int.tryParse(numStock.toString()) ?? 0);
+        final numUmbral = local['umbralStockCritico'] ?? local['umbral_stock_critico'] ?? 5;
+        final int umbralFinal = (numUmbral is num)
+            ? numUmbral.toInt()
+            : (int.tryParse(numUmbral.toString()) ?? 5);
+        final String nombreFinal = (local['nombre']?.toString().trim().isNotEmpty == true)
+            ? local['nombre'].toString().trim()
+            : 'Producto sin nombre';
+
         return {
           'uuid': local['uuid'],
           'codigo_local': local['id'],
-          'nombre': local['nombre'],
-          'tipo': local['tipo'] ?? 'planta',
-          'notas_botanicas': local['notas'] ?? '',
-          'precio_venta': local['precioVenta'],
-          'costo': local['costo'],
-          'stock': local['cantidadEnInventario'] ?? 0,
-          'umbral_stock_critico': local['umbralStockCritico'] ?? 5,
+          'nombre': nombreFinal,
+          'tipo': local['tipo']?.toString().toLowerCase() ?? 'planta',
+          'notas_botanicas': local['notas'] ?? local['notas_botanicas'] ?? '',
+          'precio_venta': precioVentaFinal,
+          'costo': costoFinal,
+          'stock': stockFinal,
+          'umbral_stock_critico': umbralFinal,
           'activo': local['activo'] == 1 || local['activo'] == true,
           'imagen_url': local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
               ? local['imagenes'].toString().split(',').first

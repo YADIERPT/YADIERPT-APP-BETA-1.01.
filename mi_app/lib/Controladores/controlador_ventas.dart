@@ -10,6 +10,7 @@ import '../Modelos/movimiento_inventario.dart';
 import '../BaseDatos/base_datos.dart';
 import '../IA/Controladores/controlador_ia_compras.dart';
 import '../Servicios/servicio_ticket_pdf.dart';
+import '../Servicios/sync_service.dart';
 import 'controlador_inventario.dart';
 import 'controlador_finanzas.dart';
 import 'controlador_perfil.dart';
@@ -647,6 +648,7 @@ class ControladorVentas extends ChangeNotifier {
       }
 
       notifyListeners();
+      SyncService.instancia.pushLocalChanges().ignore();
       return venta;
     }
     return null;
@@ -881,6 +883,7 @@ class ControladorVentas extends ChangeNotifier {
     // Refrescar estado local y financiero en memoria
     await cargarVentas();
     await controladorFinanzas.cargarTransacciones();
+    SyncService.instancia.pushLocalChanges().ignore();
   }
 
   /// Liquida la totalidad del saldo pendiente de una venta de forma atómica y actualiza finanzas
@@ -932,6 +935,7 @@ class ControladorVentas extends ChangeNotifier {
         }
       });
       debugPrint('Venta guardada en SQLite (sin alterar stock): ${venta.id}');
+      SyncService.instancia.pushLocalChanges().ignore();
     } catch (e, stackTrace) {
       debugPrint('CRÍTICO: Error al insertar venta en SQLite (_guardarVentaEnBD): $e\n$stackTrace');
       rethrow;
@@ -1041,6 +1045,7 @@ class ControladorVentas extends ChangeNotifier {
             controladorInventario.obtenerProducto(articulo.producto.id);
         prodMemoria?.reducirInventario(articulo.cantidad);
       }
+      SyncService.instancia.pushLocalChanges().ignore();
     } catch (e, stackTrace) {
       debugPrint('CRÍTICO: Fallo al guardar venta en SQLite: $e\n$stackTrace');
       rethrow;
