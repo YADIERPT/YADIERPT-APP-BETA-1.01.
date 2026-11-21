@@ -162,6 +162,10 @@ class _InventarioVistaState extends State<InventarioVista> {
     final resImages = await syncService.syncImages();
     final resPull = await syncService.pullCloudChanges();
 
+    debugPrint('Inventario [_handleRefresh]: resPush.exitoso=${resPush.exitoso} (error: ${resPush.error})');
+    debugPrint('Inventario [_handleRefresh]: resImages.exitoso=${resImages.exitoso} (error: ${resImages.error})');
+    debugPrint('Inventario [_handleRefresh]: resPull.exitoso=${resPull.exitoso} (error: ${resPull.error})');
+
     // 2. Recargar catálogo y modelos locales en memoria
     final rolActual = cAuth.usuarioActual?.rol;
     final bool esDueno = rolActual?.esDuena ?? false;

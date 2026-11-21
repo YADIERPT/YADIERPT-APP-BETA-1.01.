@@ -1,12 +1,3 @@
-import '../Modelos/resumen_inicio.dart';
-import '../Modelos/venta.dart';
-import '../IA/Controladores/controlador_ia_compras.dart';
-import 'controlador_inventario.dart';
-import 'controlador_ventas.dart';
-import 'controlador_finanzas.dart';
-import 'controlador_perfil.dart';
-import 'controlador_biometrico.dart';
-
 import 'package:flutter/foundation.dart';
 
 import '../Modelos/producto.dart';
@@ -136,45 +127,45 @@ class ControladorInicio extends ChangeNotifier {
       ventasPeriodo = controladorVentas.ventas
           .where((v) =>
               v.estado == EstadoVenta.completada &&
-              v.fecha.isAfter(hace7Dias))
+              v.fecha.toLocal().isAfter(hace7Dias))
           .toList();
     } else if (_periodoSeleccionado == 'Mes') {
       final hace30Dias = hoy.subtract(const Duration(days: 30));
       ventasPeriodo = controladorVentas.ventas
           .where((v) =>
               v.estado == EstadoVenta.completada &&
-              v.fecha.isAfter(hace30Dias))
+              v.fecha.toLocal().isAfter(hace30Dias))
           .toList();
     } else {
-      ventasPeriodo = controladorVentas.ventas
-          .where((v) =>
-              v.estado == EstadoVenta.completada &&
-              v.fecha.year == hoy.year &&
-              v.fecha.month == hoy.month &&
-              v.fecha.day == hoy.day)
-          .toList();
+      ventasPeriodo = controladorVentas.ventas.where((v) {
+        final fLocal = v.fecha.toLocal();
+        return v.estado == EstadoVenta.completada &&
+            fLocal.year == hoy.year &&
+            fLocal.month == hoy.month &&
+            fLocal.day == hoy.day;
+      }).toList();
     }
 
     // Transacciones de ingreso del periodo (Ventas al contado + Enganches de apartados + Abonos)
     final transaccionesPeriodo = controladorFinanzas.transacciones.where((t) {
       if (!t.esIngreso) return false;
+      final fLocal = t.fecha.toLocal();
       if (_periodoSeleccionado == 'Semana') {
         final hace7Dias = hoy.subtract(const Duration(days: 7));
-        return t.fecha.isAfter(hace7Dias);
+        return fLocal.isAfter(hace7Dias);
       } else if (_periodoSeleccionado == 'Mes') {
         final hace30Dias = hoy.subtract(const Duration(days: 30));
-        return t.fecha.isAfter(hace30Dias);
+        return fLocal.isAfter(hace30Dias);
       } else {
-        return t.fecha.year == hoy.year &&
-            t.fecha.month == hoy.month &&
-            t.fecha.day == hoy.day;
+        return fLocal.year == hoy.year &&
+            fLocal.month == hoy.month &&
+            fLocal.day == hoy.day;
       }
     }).toList();
 
     // Integridad Financiera: "Ingresos Totales" refleja el flujo de caja real ingresado
     // (ventas de contado, enganches y abonos registrados en la tabla 'transacciones').
-    final bool usarTransacciones = transaccionesPeriodo.isNotEmpty ||
-        controladorFinanzas.transacciones.isNotEmpty;
+    final bool usarTransacciones = transaccionesPeriodo.isNotEmpty;
     final double totalVentas = usarTransacciones
         ? transaccionesPeriodo.fold(0.0, (sum, t) => sum + t.monto)
         : ventasPeriodo.fold(0.0, (sum, v) => sum + v.total);
@@ -207,7 +198,7 @@ class ControladorInicio extends ChangeNotifier {
 
     if (usarTransacciones) {
       for (var t in transaccionesPeriodo) {
-        final int hr = t.fecha.hour;
+        final int hr = t.fecha.toLocal().hour;
         ventasPorHoraMap.putIfAbsent(
           hr,
           () => {'hora': '$hr:00', 'monto': 0.0, 'conteo': 0},
@@ -219,7 +210,7 @@ class ControladorInicio extends ChangeNotifier {
       }
     } else {
       for (var v in ventasPeriodo) {
-        final int hr = v.fecha.hour;
+        final int hr = v.fecha.toLocal().hour;
         ventasPorHoraMap.putIfAbsent(
           hr,
           () => {'hora': '$hr:00', 'monto': 0.0, 'conteo': 0},
@@ -348,8 +339,8 @@ class ControladorInicio extends ChangeNotifier {
     int ventasApartadas = 0;
 
     for (var venta in controladorVentas.ventas) {
-      if (venta.fecha.isAfter(inicioDelDia) &&
-          venta.fecha.isBefore(finDelDia)) {
+      final fLocal = venta.fecha.toLocal();
+      if (fLocal.isAfter(inicioDelDia) && fLocal.isBefore(finDelDia)) {
         if (venta.estado == EstadoVenta.completada) {
           ventasCompletadas++;
         } else if (venta.estado == EstadoVenta.apartada) {

@@ -58,17 +58,23 @@ class ControladorCuentasPorCobrar extends ChangeNotifier {
       // Consulta los IDs de todas las ventas que tienen historial de abonos en SQLite
       final rawAbonos = await db.query(
         'abonos_venta',
-        columns: ['venta_id'],
+        columns: ['venta_id', 'venta_uuid'],
         distinct: true,
       );
-      final Set<String> idsConAbonos =
-          rawAbonos.map((r) => r['venta_id'].toString().trim()).toSet();
+      final Set<String> idsConAbonos = rawAbonos
+          .expand((r) => [
+                r['venta_id']?.toString().trim() ?? '',
+                r['venta_uuid']?.toString().trim() ?? '',
+              ])
+          .where((s) => s.isNotEmpty)
+          .toSet();
 
       _cuentasPorCobrar = controladorVentas.ventas.where((v) {
         if (v.estado == EstadoVenta.cancelada) return false;
         return v.estado == EstadoVenta.apartada ||
             v.estado == EstadoVenta.liquidada ||
             idsConAbonos.contains(v.id.trim()) ||
+            idsConAbonos.contains(v.uuid.trim()) ||
             v.tieneSaldoPendiente;
       }).toList();
 
@@ -82,10 +88,11 @@ class ControladorCuentasPorCobrar extends ChangeNotifier {
   /// Consulta el historial cronológico de abonos vinculados a una venta específica
   Future<List<Abono>> obtenerAbonosDeVenta(String ventaId) async {
     final db = await BaseDeDatos.instancia.database;
+    final idLimpio = ventaId.trim();
     final resultados = await db.query(
       'abonos_venta',
-      where: 'venta_id = ?',
-      whereArgs: [ventaId.trim()],
+      where: 'venta_id = ? OR venta_uuid = ?',
+      whereArgs: [idLimpio, idLimpio],
       orderBy: 'fecha DESC',
     );
     return resultados.map((mapa) => Abono.fromMap(mapa)).toList();
@@ -334,13 +341,24 @@ class ControladorCuentasPorCobrar extends ChangeNotifier {
         av.precioUnitario,
         (av.cantidad * av.precioUnitario) AS subtotal
       FROM deudores d
-      JOIN ventas v ON d.venta_id = v.id
-      JOIN articulos_venta av ON v.id = av.venta_id
-      JOIN productos p ON av.producto_id = p.id
-      WHERE d.id = ? OR d.venta_id = ?
+      JOIN ventas v ON (
+        d.venta_id = v.id 
+        OR (d.venta_uuid IS NOT NULL AND (d.venta_uuid = v.uuid OR d.venta_uuid = v.id))
+      )
+      JOIN articulos_venta av ON (
+        v.id = av.venta_id 
+        OR (v.uuid IS NOT NULL AND (v.uuid = av.venta_uuid OR v.uuid = av.venta_id))
+        OR (av.venta_uuid IS NOT NULL AND v.id = av.venta_uuid)
+      )
+      JOIN productos p ON (
+        av.producto_id = p.id 
+        OR (av.producto_uuid IS NOT NULL AND (av.producto_uuid = p.uuid OR av.producto_uuid = p.id))
+        OR (p.uuid IS NOT NULL AND av.producto_id = p.uuid)
+      )
+      WHERE d.id = ? OR d.uuid = ? OR d.venta_id = ? OR d.venta_uuid = ?
       ORDER BY p.nombre ASC;
     ''';
     final clave = deudorIdOVentaId.trim();
-    return await db.rawQuery(sql, [clave, clave]);
+    return await db.rawQuery(sql, [clave, clave, clave, clave]);
   }
 }

@@ -85,6 +85,7 @@ class ControladorVentas extends ChangeNotifier {
           ? '''
             SELECT 
               v.id AS v_id,
+              v.uuid AS v_uuid,
               v.fecha AS v_fecha,
               v.estado AS v_estado,
               v.porcentajeIva AS v_porcentajeIva,
@@ -93,10 +94,15 @@ class ControladorVentas extends ChangeNotifier {
               v.montoPagado AS v_montoPagado,
               v.notas AS v_notas,
               a.id AS a_id,
+              a.uuid AS a_uuid,
+              a.venta_id AS a_venta_id,
+              a.venta_uuid AS a_venta_uuid,
               a.cantidad AS a_cantidad,
               a.precioUnitario AS a_precioUnitario,
               a.producto_id AS a_producto_id,
+              a.producto_uuid AS a_producto_uuid,
               p.id AS p_id,
+              p.uuid AS p_uuid,
               p.nombre AS p_nombre,
               p.notas AS p_notas,
               p.precioVenta AS p_precioVenta,
@@ -109,13 +115,22 @@ class ControladorVentas extends ChangeNotifier {
             FROM (
               SELECT * FROM ventas ORDER BY fecha DESC LIMIT ? OFFSET ?
             ) v
-            LEFT JOIN articulos_venta a ON v.id = a.venta_id
-            LEFT JOIN productos p ON a.producto_id = p.id
+            LEFT JOIN articulos_venta a ON (
+              v.id = a.venta_id 
+              OR (v.uuid IS NOT NULL AND (v.uuid = a.venta_uuid OR v.uuid = a.venta_id))
+              OR (a.venta_uuid IS NOT NULL AND v.id = a.venta_uuid)
+            )
+            LEFT JOIN productos p ON (
+              a.producto_id = p.id 
+              OR (a.producto_uuid IS NOT NULL AND (a.producto_uuid = p.uuid OR a.producto_uuid = p.id))
+              OR (p.uuid IS NOT NULL AND a.producto_id = p.uuid)
+            )
             ORDER BY v.fecha DESC, a.id ASC
           '''
           : '''
             SELECT 
               v.id AS v_id,
+              v.uuid AS v_uuid,
               v.fecha AS v_fecha,
               v.estado AS v_estado,
               v.porcentajeIva AS v_porcentajeIva,
@@ -124,10 +139,15 @@ class ControladorVentas extends ChangeNotifier {
               v.montoPagado AS v_montoPagado,
               v.notas AS v_notas,
               a.id AS a_id,
+              a.uuid AS a_uuid,
+              a.venta_id AS a_venta_id,
+              a.venta_uuid AS a_venta_uuid,
               a.cantidad AS a_cantidad,
               a.precioUnitario AS a_precioUnitario,
               a.producto_id AS a_producto_id,
+              a.producto_uuid AS a_producto_uuid,
               p.id AS p_id,
+              p.uuid AS p_uuid,
               p.nombre AS p_nombre,
               p.notas AS p_notas,
               p.precioVenta AS p_precioVenta,
@@ -138,8 +158,16 @@ class ControladorVentas extends ChangeNotifier {
               p.tipo AS p_tipo,
               p.activo AS p_activo
             FROM ventas v
-            LEFT JOIN articulos_venta a ON v.id = a.venta_id
-            LEFT JOIN productos p ON a.producto_id = p.id
+            LEFT JOIN articulos_venta a ON (
+              v.id = a.venta_id 
+              OR (v.uuid IS NOT NULL AND (v.uuid = a.venta_uuid OR v.uuid = a.venta_id))
+              OR (a.venta_uuid IS NOT NULL AND v.id = a.venta_uuid)
+            )
+            LEFT JOIN productos p ON (
+              a.producto_id = p.id 
+              OR (a.producto_uuid IS NOT NULL AND (a.producto_uuid = p.uuid OR a.producto_uuid = p.id))
+              OR (p.uuid IS NOT NULL AND a.producto_id = p.uuid)
+            )
             ORDER BY v.fecha DESC, a.id ASC
           ''';
 
@@ -213,6 +241,7 @@ class ControladorVentas extends ChangeNotifier {
       const sql = '''
         SELECT 
           v.id AS v_id,
+          v.uuid AS v_uuid,
           v.fecha AS v_fecha,
           v.estado AS v_estado,
           v.porcentajeIva AS v_porcentajeIva,
@@ -221,10 +250,15 @@ class ControladorVentas extends ChangeNotifier {
           v.montoPagado AS v_montoPagado,
           v.notas AS v_notas,
           a.id AS a_id,
+          a.uuid AS a_uuid,
+          a.venta_id AS a_venta_id,
+          a.venta_uuid AS a_venta_uuid,
           a.cantidad AS a_cantidad,
           a.precioUnitario AS a_precioUnitario,
           a.producto_id AS a_producto_id,
+          a.producto_uuid AS a_producto_uuid,
           p.id AS p_id,
+          p.uuid AS p_uuid,
           p.nombre AS p_nombre,
           p.notas AS p_notas,
           p.precioVenta AS p_precioVenta,
@@ -237,8 +271,16 @@ class ControladorVentas extends ChangeNotifier {
         FROM (
           SELECT * FROM ventas ORDER BY fecha DESC LIMIT ?
         ) v
-        LEFT JOIN articulos_venta a ON v.id = a.venta_id
-        LEFT JOIN productos p ON a.producto_id = p.id
+        LEFT JOIN articulos_venta a ON (
+          v.id = a.venta_id 
+          OR (v.uuid IS NOT NULL AND (v.uuid = a.venta_uuid OR v.uuid = a.venta_id))
+          OR (a.venta_uuid IS NOT NULL AND v.id = a.venta_uuid)
+        )
+        LEFT JOIN productos p ON (
+          a.producto_id = p.id 
+          OR (a.producto_uuid IS NOT NULL AND (a.producto_uuid = p.uuid OR a.producto_uuid = p.id))
+          OR (p.uuid IS NOT NULL AND a.producto_id = p.uuid)
+        )
         ORDER BY v.fecha DESC, a.id ASC
       ''';
 
@@ -273,6 +315,7 @@ class ControladorVentas extends ChangeNotifier {
 
         mapaVentas[ventaId] = Venta(
           id: ventaId,
+          uuid: fila['v_uuid']?.toString() ?? ventaId,
           fecha: fila['v_fecha'] != null
               ? DateTime.tryParse(fila['v_fecha'].toString()) ?? DateTime.now()
               : DateTime.now(),
@@ -290,16 +333,16 @@ class ControladorVentas extends ChangeNotifier {
       }
 
       // Procesar artículo si la fila contiene uno (LEFT JOIN puede retornar nulo si la venta no tuvo artículos)
-      final dynamic articuloId = fila['a_id'];
-      final dynamic productoId = fila['a_producto_id'];
-
-      if (articuloId != null && productoId != null) {
-        final pIdStr = productoId.toString();
+      final dynamic articuloId = fila['a_id'] ?? fila['a_uuid'];
+      if (articuloId != null) {
+        final dynamic productoId = fila['a_producto_id'] ?? fila['a_producto_uuid'] ?? fila['p_id'];
+        final pIdStr = productoId?.toString() ?? 'sin_id';
 
         Producto producto;
         if (fila['p_id'] != null) {
           producto = Producto(
             id: fila['p_id'].toString(),
+            uuid: fila['p_uuid']?.toString() ?? fila['p_id'].toString(),
             nombre: fila['p_nombre']?.toString() ?? 'Producto #$pIdStr',
             notas: fila['p_notas']?.toString() ?? '',
             precioVenta: (fila['p_precioVenta'] as num?)?.toDouble() ??
@@ -327,6 +370,7 @@ class ControladorVentas extends ChangeNotifier {
           producto = enMemoria ??
               Producto(
                 id: pIdStr,
+                uuid: fila['a_producto_uuid']?.toString() ?? pIdStr,
                 nombre: 'Producto #$pIdStr',
                 precioVenta:
                     (fila['a_precioUnitario'] as num?)?.toDouble() ?? 0.0,
@@ -339,6 +383,8 @@ class ControladorVentas extends ChangeNotifier {
         final articulo = ArticuloVenta(
           id: articuloId.toString(),
           uuid: fila['a_uuid']?.toString() ?? articuloId.toString(),
+          ventaUuid: fila['a_venta_uuid']?.toString() ?? fila['v_uuid']?.toString(),
+          productoUuid: fila['a_producto_uuid']?.toString() ?? producto.uuid,
           producto: producto,
           cantidad: (fila['a_cantidad'] as num?)?.toInt() ?? 1,
           precioUnitario: (fila['a_precioUnitario'] as num?)?.toDouble() ??
@@ -929,7 +975,7 @@ class ControladorVentas extends ChangeNotifier {
         for (var articulo in venta.articulos) {
           await txn.insert(
             'articulos_venta',
-            articulo.toMap(venta.id),
+            articulo.toMap(venta.id, ventaUuidParam: venta.uuid),
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }

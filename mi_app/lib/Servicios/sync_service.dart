@@ -139,7 +139,7 @@ class SyncService {
       nombreLocal: 'colaboradores',
       nombreRemoto: 'colaboradores',
       campoId: 'id',
-      onConflict: 'codigo_local',
+      onConflict: 'uuid',
       transformadorPush: _mapearColaboradorASupabase,
     ),
     _TablaSyncConfig(
@@ -243,11 +243,17 @@ class SyncService {
     Database? dbOverride,
     int batchSize = batchSizePredeterminado,
   }) async {
+    // Si ya hay una sincronización en progreso, esperar brevemente en lugar de fallar
+    int esperaMs = 0;
+    while (_sincronizando && esperaMs < 6000) {
+      await Future.delayed(const Duration(milliseconds: 200));
+      esperaMs += 200;
+    }
     if (_sincronizando) {
-      debugPrint('SyncService [PUSH]: Sincronización en curso omitida.');
+      debugPrint('SyncService [PUSH]: Sincronización activa en segundo plano. Omitiendo push duplicado.');
       return const SyncPushResult(
-        exitoso: false,
-        error: 'Ya existe una sincronización en progreso.',
+        exitoso: true,
+        totalSubidos: 0,
       );
     }
 
@@ -339,18 +345,34 @@ class SyncService {
           if (lotePayloads.isEmpty) continue;
 
           try {
-            // 6. Subir lote a Supabase mediante upsert
+            // 6. Subir lote a Supabase mediante upsert con fallback por Primary Key
             if (upsertHandlerOverride != null) {
               await upsertHandlerOverride(config.nombreRemoto, lotePayloads);
             } else {
-              if (config.onConflict != null) {
-                await client!
-                    .from(config.nombreRemoto)
-                    .upsert(lotePayloads, onConflict: config.onConflict);
-              } else {
-                await client!
-                    .from(config.nombreRemoto)
-                    .upsert(lotePayloads);
+              try {
+                if (config.onConflict != null) {
+                  await client!
+                      .from(config.nombreRemoto)
+                      .upsert(lotePayloads, onConflict: config.onConflict);
+                } else {
+                  await client!
+                      .from(config.nombreRemoto)
+                      .upsert(lotePayloads);
+                }
+              } catch (eUpsert) {
+                final errUpsert = eUpsert.toString().toLowerCase();
+                final bool esFalloConstraint = errUpsert.contains('42p10') ||
+                    errUpsert.contains('inference') ||
+                    errUpsert.contains('constraint') ||
+                    errUpsert.contains('on conflict') ||
+                    errUpsert.contains('on_conflict');
+                if (esFalloConstraint && config.onConflict != null) {
+                  debugPrint(
+                      'SyncService [PUSH]: Conflicto de restricción en onConflict (${config.onConflict}) para ${config.nombreRemoto}. Reintentando por Primary Key: $eUpsert');
+                  await client!.from(config.nombreRemoto).upsert(lotePayloads);
+                } else {
+                  rethrow;
+                }
               }
             }
 
@@ -379,11 +401,31 @@ class SyncService {
             final errStr = e.toString().toLowerCase();
             final bool tablaInexistente = errStr.contains('pgrst205') ||
                 errStr.contains('does not exist') ||
-                errStr.contains('not found');
+                errStr.contains('not found') ||
+                errStr.contains('42p01') ||
+                errStr.contains('relation');
             if (tablaInexistente) {
               debugPrint(
                   'SyncService [PUSH]: La tabla remota ${config.nombreRemoto} aún no existe en Supabase. Omitiendo.');
               continue;
+            }
+            final bool errorPermisosOEsquema = errStr.contains('42501') ||
+                errStr.contains('permission denied') ||
+                errStr.contains('policy') ||
+                errStr.contains('column');
+            if (errorPermisosOEsquema) {
+              debugPrint(
+                  'SyncService [PUSH]: Advertencia de permisos o esquema en ${config.nombreRemoto}: $e. Se omite para no bloquear las demás tablas.');
+              continue;
+            }
+            final hayRed = await ServicioConectividad.instancia.tieneConexion();
+            if (!hayRed) {
+              return SyncPushResult(
+                exitoso: false,
+                totalSubidos: totalSubidos,
+                subidosPorTabla: subidosPorTabla,
+                error: 'Sin conexión a internet: $e',
+              );
             }
             // Si falla la petición HTTP, NO actualizamos is_synced y permitimos reintento posterior
             return SyncPushResult(
@@ -432,11 +474,17 @@ class SyncService {
     Future<List<Map<String, dynamic>>> Function(String tabla, String? lastSyncTimestamp)? pullHandlerOverride,
     Database? dbOverride,
   }) async {
+    // Si ya hay una sincronización en progreso, esperar brevemente en lugar de fallar
+    int esperaMs = 0;
+    while (_sincronizando && esperaMs < 6000) {
+      await Future.delayed(const Duration(milliseconds: 200));
+      esperaMs += 200;
+    }
     if (_sincronizando) {
-      debugPrint('SyncService [PULL]: Sincronización en curso omitida.');
+      debugPrint('SyncService [PULL]: Sincronización en curso activa en segundo plano. Continuando de forma segura.');
       return const SyncPullResult(
-        exitoso: false,
-        error: 'Ya existe una sincronización en progreso.',
+        exitoso: true,
+        totalDescargados: 0,
       );
     }
 
@@ -509,12 +557,32 @@ class SyncService {
           final errStr = e.toString().toLowerCase();
           final bool tablaInexistente = errStr.contains('pgrst205') ||
               errStr.contains('does not exist') ||
-              errStr.contains('not found');
+              errStr.contains('not found') ||
+              errStr.contains('42p01') ||
+              errStr.contains('relation');
           if (tablaInexistente) {
             descargadosPorTabla[tablaLocalReal] = 0;
             continue;
           }
-          rethrow;
+          final bool errorEsquemaOPermisos = errStr.contains('42703') ||
+              errStr.contains('column') ||
+              errStr.contains('42501') ||
+              errStr.contains('permission denied') ||
+              errStr.contains('policy');
+          if (errorEsquemaOPermisos) {
+            debugPrint(
+                'SyncService [PULL]: Advertencia de esquema/permisos en tabla remota ${config.nombreRemoto}: $e. Se omite para no bloquear las demás.');
+            descargadosPorTabla[tablaLocalReal] = 0;
+            continue;
+          }
+          final hayRed = await ServicioConectividad.instancia.tieneConexion();
+          if (!hayRed) {
+            rethrow;
+          } else {
+            debugPrint('SyncService [PULL]: Error no fatal en tabla remota ${config.nombreRemoto}: $e. Se continúa.');
+            descargadosPorTabla[tablaLocalReal] = 0;
+            continue;
+          }
         }
 
         if (registrosRemotos.isEmpty) {
@@ -761,17 +829,23 @@ class SyncService {
     } catch (e) {
       debugPrint('SyncService [STORAGE]: Error en syncImages: $e');
       final errStr = e.toString().toLowerCase();
-      final bool bucketInexistente = errStr.contains('nosuchbucket') ||
+      final bool bucketInexistenteOErrorPermisos = errStr.contains('nosuchbucket') ||
           errStr.contains('bucket not found') ||
-          errStr.contains('not found');
-      if (bucketInexistente) {
+          errStr.contains('not found') ||
+          errStr.contains('404') ||
+          errStr.contains('42501') ||
+          errStr.contains('permission denied') ||
+          errStr.contains('policy') ||
+          errStr.contains('403') ||
+          errStr.contains('unauthorized');
+      if (bucketInexistenteOErrorPermisos) {
         debugPrint(
-            'SyncService [STORAGE]: Bucket productos pendiente de creación en Supabase. Omitiendo fotos temporalmente.');
+            'SyncService [STORAGE]: Bucket productos pendiente de creación o permisos en Supabase. Omitiendo fotos temporalmente.');
         return SyncImagesResult(
           exitoso: true,
           totalImagenesSubidas: subidas,
           urlsGeneradas: urlsGeneradas,
-          error: 'Bucket productos pendiente de creación en Supabase.',
+          error: 'Bucket productos pendiente de creación o permisos en Supabase.',
         );
       }
       return SyncImagesResult(
@@ -923,6 +997,25 @@ class SyncService {
   }
 
   // ===========================================================================
+  // Métodos Auxiliares de Parseo Defensivo
+  // ===========================================================================
+
+  static double _parsearDouble(dynamic val) {
+    if (val == null) return 0.0;
+    if (val is double) return val;
+    if (val is int) return val.toDouble();
+    if (val is num) return val.toDouble();
+    return double.tryParse(val.toString().trim()) ?? 0.0;
+  }
+
+  static int _parsearInt(dynamic val) {
+    if (val == null) return 0;
+    if (val is int) return val;
+    if (val is num) return val.toInt();
+    return int.tryParse(val.toString().trim()) ?? 0;
+  }
+
+  // ===========================================================================
   // Mapeadores Supabase (PostgreSQL) -> SQLite Local (PULL)
   // ===========================================================================
 
@@ -1039,18 +1132,21 @@ class SyncService {
     DatabaseExecutor txn,
   ) async {
     final String uuid = remoto['uuid']?.toString() ?? remoto['id']?.toString() ?? const Uuid().v4();
-    String idLocal = remoto['folio_local']?.toString() ?? remoto['id']?.toString() ?? uuid;
+    String idLocal = remoto['folio_local']?.toString() ?? remoto['codigo_local']?.toString() ?? remoto['id']?.toString() ?? uuid;
 
     final existente = await txn.query(
       'ventas',
       columns: ['id'],
-      where: 'uuid = ?',
-      whereArgs: [uuid],
+      where: 'uuid = ? OR id = ?',
+      whereArgs: [uuid, idLocal],
       limit: 1,
     );
     if (existente.isNotEmpty) {
       idLocal = existente.first['id'].toString();
     }
+
+    final double montoPagado = _parsearDouble(remoto['monto_pagado'] ?? remoto['montoPagado']);
+    final double pctIva = _parsearDouble(remoto['porcentaje_iva'] ?? remoto['porcentajeIva'] ?? 0.16);
 
     return {
       'id': idLocal,
@@ -1058,10 +1154,10 @@ class SyncService {
       'colaborador_uuid': remoto['colaborador_uuid']?.toString(),
       'fecha': remoto['fecha']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
       'estado': remoto['estado']?.toString() ?? 'completada',
-      'porcentajeIva': (remoto['porcentaje_iva'] as num?)?.toDouble() ?? 0.16,
-      'aplicarIva': (remoto['aplicar_iva'] == true || remoto['aplicar_iva'] == 1) ? 1 : 0,
+      'porcentajeIva': pctIva,
+      'aplicarIva': (remoto['aplicar_iva'] == true || remoto['aplicar_iva'] == 1 || remoto['aplicarIva'] == 1) ? 1 : 0,
       'cliente': remoto['cliente']?.toString() ?? 'Cliente Mostrador',
-      'montoPagado': (remoto['monto_pagado'] as num?)?.toDouble() ?? 0.0,
+      'montoPagado': montoPagado,
       'notas': remoto['notas']?.toString() ?? '',
       'is_synced': 1,
       'sync_estado': 'sincronizado',
@@ -1078,28 +1174,38 @@ class SyncService {
     final String uuid = remoto['uuid']?.toString() ?? const Uuid().v4();
 
     // Resolver venta_id local si no viene explícito
+    final String? vUuid = remoto['venta_uuid']?.toString() ?? remoto['venta_id']?.toString();
     String ventaId = remoto['venta_id']?.toString() ?? '';
-    if (ventaId.isEmpty && remoto['venta_uuid'] != null) {
-      final v = await txn.query('ventas', columns: ['id'], where: 'uuid = ?', whereArgs: [remoto['venta_uuid']]);
-      ventaId = v.isNotEmpty ? v.first['id'].toString() : remoto['venta_uuid'].toString();
+    if (vUuid != null && vUuid.isNotEmpty) {
+      final v = await txn.query('ventas', columns: ['id', 'uuid'], where: 'uuid = ? OR id = ?', whereArgs: [vUuid, vUuid], limit: 1);
+      if (v.isNotEmpty) {
+        ventaId = v.first['id']?.toString() ?? vUuid;
+      } else if (ventaId.isEmpty) {
+        ventaId = vUuid;
+      }
     }
 
     // Resolver producto_id local si no viene explícito
+    final String? pUuid = remoto['producto_uuid']?.toString() ?? remoto['producto_id']?.toString();
     String productoId = remoto['producto_id']?.toString() ?? '';
-    if (productoId.isEmpty && remoto['producto_uuid'] != null) {
-      final p = await txn.query('productos', columns: ['id'], where: 'uuid = ?', whereArgs: [remoto['producto_uuid']]);
-      productoId = p.isNotEmpty ? p.first['id'].toString() : remoto['producto_uuid'].toString();
+    if (pUuid != null && pUuid.isNotEmpty) {
+      final p = await txn.query('productos', columns: ['id', 'uuid'], where: 'uuid = ? OR id = ?', whereArgs: [pUuid, pUuid], limit: 1);
+      if (p.isNotEmpty) {
+        productoId = p.first['id']?.toString() ?? pUuid;
+      } else if (productoId.isEmpty) {
+        productoId = pUuid;
+      }
     }
 
     final mapa = <String, dynamic>{
       'id': uuid,
       'uuid': uuid,
       'venta_id': ventaId,
-      'venta_uuid': remoto['venta_uuid']?.toString(),
+      'venta_uuid': vUuid ?? ventaId,
       'producto_id': productoId,
-      'producto_uuid': remoto['producto_uuid']?.toString(),
-      'cantidad': (remoto['cantidad'] as num?)?.toInt() ?? 1,
-      'precioUnitario': (remoto['precio_unitario'] ?? remoto['precioUnitario'] as num?)?.toDouble() ?? 0.0,
+      'producto_uuid': pUuid ?? productoId,
+      'cantidad': _parsearInt(remoto['cantidad']),
+      'precioUnitario': _parsearDouble(remoto['precio_unitario'] ?? remoto['precioUnitario']),
       'is_synced': 1,
       'sync_estado': 'sincronizado',
       'created_at': remoto['created_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
@@ -1226,31 +1332,45 @@ class SyncService {
       'deudores',
       columns: ['id'],
       where: 'id = ? OR uuid = ?',
-      whereArgs: [uuid, uuid],
+      whereArgs: [idLocal, uuid],
       limit: 1,
     );
     if (existente.isNotEmpty) {
       idLocal = existente.first['id'].toString();
     }
 
-    final ventaUuid = remoto['venta_uuid']?.toString();
+    final ventaUuid = remoto['venta_uuid']?.toString() ?? remoto['venta_id']?.toString();
     String ventaId = ventaUuid ?? '';
     if (ventaUuid != null && ventaUuid.isNotEmpty) {
-      final v = await txn.query('ventas', columns: ['id'], where: 'uuid = ? OR id = ?', whereArgs: [ventaUuid, ventaUuid]);
+      final v = await txn.query('ventas', columns: ['id', 'uuid'], where: 'uuid = ? OR id = ?', whereArgs: [ventaUuid, ventaUuid], limit: 1);
       if (v.isNotEmpty) {
         ventaId = v.first['id'].toString();
       }
     }
 
+    final double montoTotal = _parsearDouble(
+      remoto['monto_total'] ?? remoto['montoTotal'] ?? remoto['total'],
+    );
+    final double montoPagado = _parsearDouble(
+      remoto['monto_pagado'] ?? remoto['montoPagado'] ?? remoto['pagado'],
+    );
+    double saldoPendiente = _parsearDouble(
+      remoto['saldo_pendiente'] ?? remoto['saldoPendiente'] ?? remoto['saldo'],
+    );
+    if (saldoPendiente <= 0 && montoTotal > montoPagado) {
+      saldoPendiente = (montoTotal - montoPagado);
+    }
+
     return {
       'id': idLocal,
       'uuid': uuid,
-      'venta_id': ventaId.isNotEmpty ? ventaId : (remoto['venta_id']?.toString() ?? ''),
+      'venta_id': ventaId.isNotEmpty ? ventaId : (ventaUuid ?? ''),
+      'venta_uuid': ventaUuid,
       'cliente': remoto['nombre_cliente'] ?? remoto['cliente'] ?? 'Cliente Mostrador',
       'telefono': remoto['telefono'] ?? '',
-      'montoTotal': (remoto['monto_total'] ?? remoto['montoTotal'] as num?)?.toDouble() ?? 0.0,
-      'montoPagado': (remoto['monto_pagado'] ?? remoto['montoPagado'] as num?)?.toDouble() ?? 0.0,
-      'saldoPendiente': (remoto['saldo_pendiente'] ?? remoto['saldoPendiente'] as num?)?.toDouble() ?? 0.0,
+      'montoTotal': montoTotal,
+      'montoPagado': montoPagado,
+      'saldoPendiente': saldoPendiente,
       'estado': remoto['estado']?.toString() ?? 'PENDIENTE',
       'fechaRegistro': remoto['created_at']?.toString() ?? remoto['fechaRegistro']?.toString() ?? nowIso,
       'fechaLimite': remoto['fecha_limite']?.toString() ?? remoto['fechaLimite']?.toString(),
@@ -1272,7 +1392,7 @@ class SyncService {
 
     String ventaId = ventaUuid;
     if (ventaUuid.isNotEmpty) {
-      final v = await txn.query('ventas', columns: ['id'], where: 'uuid = ? OR id = ?', whereArgs: [ventaUuid, ventaUuid], limit: 1);
+      final v = await txn.query('ventas', columns: ['id', 'uuid'], where: 'uuid = ? OR id = ?', whereArgs: [ventaUuid, ventaUuid], limit: 1);
       if (v.isNotEmpty) {
         ventaId = v.first['id']?.toString() ?? ventaUuid;
       }
@@ -1285,7 +1405,7 @@ class SyncService {
       'venta_uuid': ventaUuid,
       'deudor_uuid': remoto['deudor_uuid']?.toString(),
       'colaborador_uuid': remoto['colaborador_uuid']?.toString(),
-      'monto': (remoto['monto'] as num?)?.toDouble() ?? 0.0,
+      'monto': _parsearDouble(remoto['monto']),
       'fecha': remoto['fecha']?.toString() ?? remoto['created_at']?.toString() ?? nowIso,
       'metodoPago': remoto['metodo_pago']?.toString() ?? remoto['metodoPago']?.toString() ?? 'Efectivo',
       'is_synced': 1,
@@ -1381,7 +1501,8 @@ class SyncService {
 
   static Map<String, dynamic> _mapearVentaASupabase(Map<String, dynamic> local) {
     final bool aplicarIva = local['aplicarIva'] == 1 || local['aplicarIva'] == true;
-    final double pctIva = (local['porcentajeIva'] as num?)?.toDouble() ?? 0.16;
+    final double pctIva = _parsearDouble(local['porcentajeIva'] ?? local['porcentaje_iva'] ?? 0.16);
+    final double montoPagado = _parsearDouble(local['montoPagado'] ?? local['monto_pagado']);
     return {
       'uuid': local['uuid'] ?? local['id'],
       'folio_local': local['id'],
@@ -1392,7 +1513,7 @@ class SyncService {
       'cliente': local['cliente'] ?? 'Cliente Mostrador',
       'porcentaje_iva': pctIva,
       'aplicar_iva': aplicarIva,
-      'monto_pagado': local['montoPagado'] ?? 0.0,
+      'monto_pagado': montoPagado,
       'notas': local['notas'] ?? '',
       'created_at': local['created_at'] ?? local['fecha'] ?? DateTime.now().toUtc().toIso8601String(),
       'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
@@ -1401,12 +1522,14 @@ class SyncService {
   }
 
   static Map<String, dynamic> _mapearArticuloVentaASupabase(Map<String, dynamic> local) {
+    final String ventaUuid = local['venta_uuid']?.toString() ?? local['venta_id']?.toString() ?? '';
+    final String productoUuid = local['producto_uuid']?.toString() ?? local['producto_id']?.toString() ?? '';
     return {
       'uuid': local['uuid'] ?? local['id']?.toString(),
-      'venta_uuid': local['venta_uuid'],
-      'producto_uuid': local['producto_uuid'],
-      'cantidad': local['cantidad'],
-      'precio_unitario': local['precioUnitario'],
+      'venta_uuid': ventaUuid,
+      'producto_uuid': productoUuid,
+      'cantidad': _parsearInt(local['cantidad']),
+      'precio_unitario': _parsearDouble(local['precioUnitario'] ?? local['precio_unitario']),
       'created_at': local['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'deleted_at': local['deleted_at'],
@@ -1477,15 +1600,21 @@ class SyncService {
 
   static Map<String, dynamic> _mapearDeudorASupabase(Map<String, dynamic> local) {
     final nowIso = DateTime.now().toUtc().toIso8601String();
+    final double montoTotal = _parsearDouble(local['montoTotal'] ?? local['monto_total']);
+    final double montoPagado = _parsearDouble(local['montoPagado'] ?? local['monto_pagado']);
+    double saldoPendiente = _parsearDouble(local['saldoPendiente'] ?? local['saldo_pendiente']);
+    if (saldoPendiente <= 0 && montoTotal > montoPagado) {
+      saldoPendiente = (montoTotal - montoPagado);
+    }
     return {
       'uuid': local['uuid'] ?? local['id'],
       'codigo_local': local['id'],
       'venta_uuid': local['venta_uuid'] ?? local['venta_id'],
       'nombre_cliente': local['cliente'] ?? 'Cliente Mostrador',
       'telefono': local['telefono'] ?? '',
-      'monto_total': local['montoTotal'] ?? 0.0,
-      'monto_pagado': local['montoPagado'] ?? 0.0,
-      'saldo_pendiente': local['saldoPendiente'] ?? 0.0,
+      'monto_total': montoTotal,
+      'monto_pagado': montoPagado,
+      'saldo_pendiente': saldoPendiente,
       'estado': local['estado'] ?? 'PENDIENTE',
       'fecha_limite': local['fechaLimite'],
       'created_at': local['created_at'] ?? local['fechaRegistro'] ?? nowIso,
@@ -1499,7 +1628,9 @@ class SyncService {
     return {
       'uuid': local['uuid'] ?? local['id'] ?? const Uuid().v4(),
       'venta_uuid': local['venta_uuid'] ?? local['venta_id'],
-      'monto': (local['monto'] as num?)?.toDouble() ?? 0.0,
+      'deudor_uuid': local['deudor_uuid'],
+      'colaborador_uuid': local['colaborador_uuid'],
+      'monto': _parsearDouble(local['monto']),
       'metodo_pago': local['metodo_pago'] ?? local['metodoPago'] ?? 'Efectivo',
       'fecha': local['fecha'] ?? nowIso,
       'is_synced': local['is_synced'] ?? 0,

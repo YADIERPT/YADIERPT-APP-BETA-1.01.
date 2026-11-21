@@ -14,6 +14,7 @@ import '../deudores_vista.dart';
 import '../inventario_vista.dart';
 import '../../Controladores/controlador_cuentas_por_cobrar.dart';
 import '../../Servicios/motor_feedback.dart';
+import '../../Servicios/servicio_conectividad.dart';
 import '../../Servicios/sync_service.dart';
 import '../../Utilidades/formateador.dart';
 
@@ -75,6 +76,10 @@ class _DashboardVistaState extends State<DashboardVista> {
     final resImages = await syncService.syncImages();
     final resPull = await syncService.pullCloudChanges();
 
+    debugPrint('Dashboard [_handleRefresh]: resPush.exitoso=${resPush.exitoso} (error: ${resPush.error})');
+    debugPrint('Dashboard [_handleRefresh]: resImages.exitoso=${resImages.exitoso} (error: ${resImages.error})');
+    debugPrint('Dashboard [_handleRefresh]: resPull.exitoso=${resPull.exitoso} (error: ${resPull.error})');
+
     // 2. Recargar modelos y métricas locales en memoria tras el Pull
     await cInv.cargarProductos();
     await cVentas.cargarVentas();
@@ -110,26 +115,51 @@ class _DashboardVistaState extends State<DashboardVista> {
         ),
       );
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Row(
-            children: [
-              Icon(Icons.cloud_off_rounded, color: Colors.white, size: 20),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Trabajando sin conexión (Offline)',
-                  style: TextStyle(fontWeight: FontWeight.w500),
+      final bool hayConexion = await ServicioConectividad.instancia.tieneConexion();
+      if (!mounted) return;
+      if (!hayConexion) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Row(
+              children: [
+                Icon(Icons.cloud_off_rounded, color: Colors.white, size: 20),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Trabajando sin conexión (Offline)',
+                    style: TextStyle(fontWeight: FontWeight.w500),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
+            backgroundColor: const Color(0xFFEF6C00),
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            duration: const Duration(seconds: 3),
           ),
-          backgroundColor: const Color(0xFFEF6C00),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          duration: const Duration(seconds: 3),
-        ),
-      );
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Row(
+              children: [
+                Icon(Icons.sync_problem_rounded, color: Colors.white, size: 20),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Sincronización pendiente: cambios guardados en el dispositivo',
+                    style: TextStyle(fontWeight: FontWeight.w500),
+                  ),
+                ),
+              ],
+            ),
+            backgroundColor: const Color(0xFF1565C0),
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
     }
   }
 

@@ -66,13 +66,17 @@ class ArticuloVenta {
   double get subtotal => cantidad * precioUnitario;
 
   Map<String, dynamic> toMap(String ventaId, {String? ventaUuidParam}) {
+    final String resolvedVentaUuid =
+        ventaUuidParam ?? (ventaUuid != null && ventaUuid!.isNotEmpty ? ventaUuid! : ventaId);
+    final String resolvedProductoUuid =
+        productoUuid ?? (producto.uuid.isNotEmpty ? producto.uuid : producto.id);
     return {
       'id': id,
       'uuid': uuid,
       'venta_id': ventaId,
-      'venta_uuid': ventaUuidParam ?? ventaUuid,
+      'venta_uuid': resolvedVentaUuid,
       'producto_id': producto.id,
-      'producto_uuid': productoUuid ?? producto.uuid,
+      'producto_uuid': resolvedProductoUuid,
       'cantidad': cantidad,
       'precioUnitario': precioUnitario,
       'created_at': createdAt,
@@ -84,15 +88,19 @@ class ArticuloVenta {
   }
 
   factory ArticuloVenta.fromMap(Map<String, dynamic> map, Producto producto) {
-    final rawUuid = map['uuid']?.toString() ?? const Uuid().v4();
+    final rawUuid = map['uuid']?.toString() ?? map['id']?.toString() ?? const Uuid().v4();
+    final pUnitario = map['precioUnitario'] != null
+        ? (map['precioUnitario'] as num).toDouble()
+        : (map['precio_unitario'] != null ? (map['precio_unitario'] as num).toDouble() : 0.0);
+    final cant = map['cantidad'] != null ? (map['cantidad'] as num).toInt() : 1;
     return ArticuloVenta(
       id: map['id']?.toString() ?? rawUuid,
       uuid: rawUuid,
-      ventaUuid: map['venta_uuid']?.toString(),
-      productoUuid: map['producto_uuid']?.toString() ?? producto.uuid,
+      ventaUuid: map['venta_uuid']?.toString() ?? map['venta_id']?.toString(),
+      productoUuid: map['producto_uuid']?.toString() ?? (producto.uuid.isNotEmpty ? producto.uuid : producto.id),
       producto: producto,
-      cantidad: (map['cantidad'] as num).toInt(),
-      precioUnitario: (map['precioUnitario'] as num).toDouble(),
+      cantidad: cant,
+      precioUnitario: pUnitario,
       createdAt: map['created_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
       updatedAt: map['updated_at']?.toString(),
       deletedAt: map['deleted_at']?.toString(),
@@ -202,10 +210,23 @@ class Venta {
     List<ArticuloVenta> articulosCargados,
   ) {
     final estadoRaw = map['estado']?.toString().toLowerCase().trim() ?? '';
-    final rawUuid = map['uuid']?.toString() ?? const Uuid().v4();
+    final rawUuid = map['uuid']?.toString() ?? map['id']?.toString() ?? const Uuid().v4();
     final fechaParsed = map['fecha'] != null
         ? DateTime.tryParse(map['fecha'].toString()) ?? DateTime.now()
         : DateTime.now();
+    final numPagado = map['montoPagado'] ?? map['monto_pagado'];
+    final double montoPagadoParsed = numPagado != null
+        ? ((numPagado is num) ? numPagado.toDouble() : (double.tryParse(numPagado.toString()) ?? 0.0))
+        : 0.0;
+    final numIva = map['porcentajeIva'] ?? map['porcentaje_iva'];
+    final double pctIvaParsed = numIva != null
+        ? ((numIva is num) ? numIva.toDouble() : (double.tryParse(numIva.toString()) ?? 0.16))
+        : 0.16;
+    final aplicarIvaRaw = map['aplicarIva'] ?? map['aplicar_iva'];
+    final bool aplicarIvaParsed = aplicarIvaRaw != null
+        ? (aplicarIvaRaw == 1 || aplicarIvaRaw == true)
+        : true;
+
     return Venta(
       id: map['id']?.toString() ?? rawUuid,
       uuid: rawUuid,
@@ -215,10 +236,10 @@ class Venta {
         (e) => e.name.toLowerCase() == estadoRaw,
         orElse: () => EstadoVenta.enProceso,
       ),
-      porcentajeIva: (map['porcentajeIva'] as num?)?.toDouble() ?? 0.16,
-      aplicarIva: map['aplicarIva'] != null ? map['aplicarIva'] == 1 : true,
+      porcentajeIva: pctIvaParsed,
+      aplicarIva: aplicarIvaParsed,
       cliente: map['cliente']?.toString() ?? 'Cliente Mostrador',
-      montoPagado: (map['montoPagado'] as num?)?.toDouble() ?? 0.0,
+      montoPagado: montoPagadoParsed,
       notas: map['notas']?.toString() ?? '',
       createdAt: map['created_at']?.toString() ?? fechaParsed.toIso8601String(),
       updatedAt: map['updated_at']?.toString(),
