@@ -237,8 +237,9 @@ class ControladorSincronizacion extends ChangeNotifier {
   /// Sincronización silenciosa en segundo plano sin interrumpir ni bloquear la navegación
   void sincronizarEnSegundoPlano() {
     if (_sincronizando || _servicioSupabase.modoLocalPuro || !_syncHabilitada) return;
-    sincronizarManual().ignore();
-    SyncService.instancia.syncAll().ignore();
+    sincronizarManual()
+        .then((_) => SyncService.instancia.syncAll())
+        .ignore();
   }
 
   /// Reinicia el contador de reintentos para los elementos con error en la cola y ejecuta una sincronización

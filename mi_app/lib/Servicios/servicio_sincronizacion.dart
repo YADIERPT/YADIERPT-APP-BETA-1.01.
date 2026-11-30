@@ -8,6 +8,7 @@ import 'servicio_supabase.dart';
 import 'servicio_conectividad.dart';
 import 'servicio_autenticacion_supabase.dart';
 import 'servicio_almacenamiento_imagenes.dart';
+import 'sync_service.dart';
 
 /// Contrato para interactuar con la fuente remota de sincronización (Supabase u origen simulado).
 abstract class FuenteRemotaSincronizacion {
@@ -144,6 +145,23 @@ class ServicioSincronizacion {
       final db = dbOverride ?? (await BaseDeDatos.instancia.database);
       final dispositivoId = await _obtenerDispositivoId(db);
 
+      // 0. Procesar primero la cola de imágenes pendientes hacia Supabase Storage (Fase 6)
+      // para publicar URLs HTTPS reales en lugar de rutas locales del dispositivo.
+      try {
+        final client = clientOverride ?? ServicioSupabase.instancia.client;
+        if (client != null) {
+          await ServicioAlmacenamientoImagenes.instancia.procesarColaSubida(
+            clientOverride: client,
+          );
+          await SyncService.instancia.syncImages(
+            clientOverride: client,
+            dbOverride: db,
+          );
+        }
+      } catch (e) {
+        debugPrint('Aviso al procesar cola de imágenes en sincronización: $e');
+      }
+
       // 1. Fase PUSH: Vaciar cola de salida (Outbox) hacia Supabase
       final resPush = await _ejecutarPush(fuenteRemota, db, dispositivoId);
       totalSubidos = resPush.subidos;
@@ -159,18 +177,6 @@ class ServicioSincronizacion {
 
       // 2. Fase PULL: Descargar mutaciones remotas e integrar en SQLite local
       totalDescargados = await _ejecutarPull(fuenteRemota, db, dispositivoId);
-
-      // 2b. Procesar cola de imágenes pendientes hacia Supabase Storage (Fase 6)
-      try {
-        final client = clientOverride ?? ServicioSupabase.instancia.client;
-        if (client != null) {
-          await ServicioAlmacenamientoImagenes.instancia.procesarColaSubida(
-            clientOverride: client,
-          );
-        }
-      } catch (e) {
-        debugPrint('Aviso al procesar cola de imágenes en sincronización: $e');
-      }
 
       // 3. Registrar éxito y timestamp en config_sync
       final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -252,19 +258,26 @@ class ServicioSincronizacion {
           final int idCola = (item['id'] as num).toInt();
           final String registroUuid = item['registro_uuid'].toString();
           try {
-            Map<String, dynamic> payload = jsonDecode(item['payload_json'].toString());
-            // Si el payload guardado en cola estaba vacío, lo reconstruimos desde la tabla local
-            if (payload.isEmpty) {
-              final local = await db.query(
-                tabla,
-                where: 'uuid = ?',
-                whereArgs: [registroUuid],
-              );
-              if (local.isNotEmpty) {
-                payload = _mapearFilaLocalASupabase(tabla, local.first, dispositivoId);
-              }
+            Map<String, dynamic> payload = {};
+            // Reconstruir desde la fila actual en SQLite cuando exista para asegurar
+            // valores vigentes (ej. URLs remotas tras syncImages) y evitar doble mapeo.
+            final local = await db.query(
+              tabla,
+              where: 'uuid = ?',
+              whereArgs: [registroUuid],
+              limit: 1,
+            );
+            if (local.isNotEmpty) {
+              payload = _mapearFilaLocalASupabase(tabla, local.first, dispositivoId);
             } else {
-              payload = _mapearPayloadASupabase(tabla, payload, dispositivoId);
+              final decoded = jsonDecode(item['payload_json'].toString());
+              if (decoded is Map && decoded.isNotEmpty) {
+                payload = _mapearPayloadASupabase(
+                  tabla,
+                  Map<String, dynamic>.from(decoded),
+                  dispositivoId,
+                );
+              }
             }
 
             if (payload.isNotEmpty) {
@@ -284,13 +297,26 @@ class ServicioSincronizacion {
 
         if (payloadsParaSupabase.isNotEmpty) {
           try {
-            // Envío idempotente con UPSERT por uuid
-            await fuenteRemota.upsertLote(
-              tabla,
-              payloadsParaSupabase,
-            );
+            // Envío idempotente con UPSERT por uuid agrupando por firma de claves
+            final Map<String, List<Map<String, dynamic>>> gruposPorClaves = {};
+            for (final payload in payloadsParaSupabase) {
+              final firma = payload.keys.join('|');
+              gruposPorClaves.putIfAbsent(firma, () => []).add(payload);
+            }
+            for (final grupoPayloads in gruposPorClaves.values) {
+              await fuenteRemota.upsertLote(
+                tabla,
+                grupoPayloads,
+              );
+            }
 
             // Eliminar de la cola y marcar como sincronizado en la base local
+            final infoCols = await db.rawQuery('PRAGMA table_info($tabla)');
+            final tieneIsSynced = infoCols.any((col) => col['name'] == 'is_synced');
+            final valoresSync = <String, Object?>{
+              'sync_estado': 'sincronizado',
+              if (tieneIsSynced) 'is_synced': 1,
+            };
             await db.transaction((txn) async {
               for (final idCola in idsColaExitosos) {
                 await txn.delete('cola_sincronizacion', where: 'id = ?', whereArgs: [idCola]);
@@ -298,7 +324,7 @@ class ServicioSincronizacion {
               for (final u in uuidsExitosos) {
                 await txn.update(
                   tabla,
-                  {'sync_estado': 'sincronizado'},
+                  valoresSync,
                   where: 'uuid = ?',
                   whereArgs: [u],
                 );
@@ -409,7 +435,10 @@ class ServicioSincronizacion {
 
     switch (tabla) {
       case 'productos':
-        final fila = _mapearSupabaseAProductoLocal(remoto);
+        final fila = _mapearSupabaseAProductoLocal(
+          remoto,
+          localExistente: locales.isNotEmpty ? locales.first : null,
+        );
         if (locales.isEmpty) {
           await txn.insert('productos', fila, conflictAlgorithm: ConflictAlgorithm.replace);
         } else {
@@ -443,7 +472,7 @@ class ServicioSincronizacion {
             );
             await txn.update(
               'productos',
-              {'cantidadEnInventario': nuevoStock},
+              {'cantidadEnInventario': nuevoStock < 0 ? 0 : nuevoStock},
               where: 'uuid = ?',
               whereArgs: [prodUuid],
             );
@@ -518,6 +547,19 @@ class ServicioSincronizacion {
   // Mapeadores de Esquema Local SQLite <-> Supabase PostgreSQL
   // ===========================================================================
 
+  static bool _esUrlRemotaOAsset(String ruta) {
+    final lower = ruta.toLowerCase();
+    return lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('assets/');
+  }
+
+  static String? _nullSiVacio(dynamic v) {
+    if (v == null) return null;
+    final s = v.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
   Map<String, dynamic> _mapearFilaLocalASupabase(
     String tabla,
     Map<String, dynamic> local,
@@ -545,9 +587,23 @@ class ServicioSincronizacion {
             ? local['nombre'].toString().trim()
             : 'Producto sin nombre';
 
-        return {
+        final bool tieneCampoImagenes = local.containsKey('imagenes');
+        final String imagenesRaw = local['imagenes']?.toString().trim() ?? '';
+        final List<String> rutas = imagenesRaw.isNotEmpty
+            ? imagenesRaw
+                .split(',')
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toList()
+            : const [];
+        final List<String> rutasPublicables =
+            rutas.where(_esUrlRemotaOAsset).toList();
+        final bool tieneSoloRutasLocales =
+            rutas.isNotEmpty && rutasPublicables.isEmpty;
+
+        final Map<String, dynamic> payload = {
           'uuid': local['uuid'],
-          'codigo_local': local['id'],
+          'codigo_local': local['id'] ?? local['codigo_local'],
           'nombre': nombreFinal,
           'tipo': local['tipo']?.toString().toLowerCase() ?? 'planta',
           'notas_botanicas': local['notas'] ?? local['notas_botanicas'] ?? '',
@@ -556,32 +612,41 @@ class ServicioSincronizacion {
           'stock': stockFinal,
           'umbral_stock_critico': umbralFinal,
           'activo': local['activo'] == 1 || local['activo'] == true,
-          'imagen_url': local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
-              ? local['imagenes'].toString().split(',').first
-              : null,
-          'miniatura_url': local['imagenes'] != null && local['imagenes'].toString().split(',').length > 1
-              ? local['imagenes'].toString().split(',')[1]
-              : (local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
-                  ? local['imagenes'].toString().split(',').first
-                  : null),
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
           'deleted_at': local['deleted_at'],
         };
 
+        if (!tieneCampoImagenes &&
+            (local.containsKey('imagen_url') || local.containsKey('miniatura_url'))) {
+          payload['imagen_url'] = local['imagen_url'];
+          payload['miniatura_url'] = local['miniatura_url'];
+        } else if (rutas.isEmpty) {
+          payload['imagen_url'] = null;
+          payload['miniatura_url'] = null;
+        } else if (!tieneSoloRutasLocales) {
+          payload['imagen_url'] = rutasPublicables.first;
+          payload['miniatura_url'] = rutasPublicables.length > 1
+              ? rutasPublicables[1]
+              : rutasPublicables.first;
+        }
+
+        return payload;
+
       case 'ventas':
-        final bool aplicarIva = local['aplicarIva'] == 1 || local['aplicarIva'] == true;
-        final double pctIva = (local['porcentajeIva'] as num?)?.toDouble() ?? 0.16;
+        final dynamic rawAplicarIva = local['aplicarIva'] ?? local['aplicar_iva'];
+        final bool aplicarIva = rawAplicarIva == 1 || rawAplicarIva == true;
+        final double pctIva = ((local['porcentajeIva'] ?? local['porcentaje_iva']) as num?)?.toDouble() ?? 0.16;
         return {
           'uuid': local['uuid'],
-          'folio_local': local['id'],
-          'colaborador_uuid': local['colaborador_uuid'],
+          'folio_local': local['id'] ?? local['folio_local'],
+          'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
           'fecha': local['fecha'],
           'estado': local['estado'],
-          'forma_pago': 'Efectivo',
+          'forma_pago': local['forma_pago'] ?? 'Efectivo',
           'cliente': local['cliente'] ?? 'Cliente Mostrador',
           'porcentaje_iva': pctIva,
           'aplicar_iva': aplicarIva,
-          'monto_pagado': local['montoPagado'] ?? 0.0,
+          'monto_pagado': local['montoPagado'] ?? local['monto_pagado'] ?? 0.0,
           'notas': local['notas'] ?? '',
           'dispositivo_id': local['dispositivo_id'] ?? dispositivoId,
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
@@ -594,7 +659,7 @@ class ServicioSincronizacion {
           'venta_uuid': local['venta_uuid'],
           'producto_uuid': local['producto_uuid'],
           'cantidad': local['cantidad'],
-          'precio_unitario': local['precioUnitario'],
+          'precio_unitario': local['precioUnitario'] ?? local['precio_unitario'] ?? 0.0,
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
           'deleted_at': local['deleted_at'],
         };
@@ -603,13 +668,13 @@ class ServicioSincronizacion {
         return {
           'uuid': local['uuid'],
           'venta_uuid': local['venta_uuid'],
-          'nombre_cliente': local['cliente'],
+          'nombre_cliente': local['cliente'] ?? local['nombre_cliente'] ?? 'Cliente Mostrador',
           'telefono': local['telefono'] ?? '',
-          'monto_total': local['montoTotal'],
-          'monto_pagado': local['montoPagado'],
-          'saldo_pendiente': local['saldoPendiente'],
+          'monto_total': local['montoTotal'] ?? local['monto_total'] ?? 0.0,
+          'monto_pagado': local['montoPagado'] ?? local['monto_pagado'] ?? 0.0,
+          'saldo_pendiente': local['saldoPendiente'] ?? local['saldo_pendiente'] ?? 0.0,
           'estado': local['estado'],
-          'fecha_limite': local['fechaLimite'],
+          'fecha_limite': local['fechaLimite'] ?? local['fecha_limite'],
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
           'deleted_at': local['deleted_at'],
         };
@@ -618,25 +683,26 @@ class ServicioSincronizacion {
         return {
           'uuid': local['uuid'],
           'venta_uuid': local['venta_uuid'],
-          'deudor_uuid': local['deudor_uuid'],
+          'deudor_uuid': _nullSiVacio(local['deudor_uuid']),
           'monto': local['monto'],
           'fecha': local['fecha'],
-          'metodo_pago': local['metodoPago'] ?? 'Efectivo',
-          'colaborador_uuid': local['colaborador_uuid'],
+          'metodo_pago': local['metodoPago'] ?? local['metodo_pago'] ?? 'Efectivo',
+          'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
           'dispositivo_id': local['dispositivo_id'] ?? dispositivoId,
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
           'deleted_at': local['deleted_at'],
         };
 
       case 'movimientos_inventario':
+        final tipoRaw = local['tipo']?.toString().trim().toLowerCase() ?? '';
         return {
           'uuid': local['uuid'],
           'producto_uuid': local['producto_uuid'],
-          'tipo': local['tipo'],
+          'tipo': tipoRaw.isNotEmpty ? tipoRaw : 'ajuste',
           'cantidad': local['cantidad'],
-          'referencia_uuid': local['referencia_uuid'],
+          'referencia_uuid': _nullSiVacio(local['referencia_uuid']),
           'motivo': local['motivo'],
-          'colaborador_uuid': local['colaborador_uuid'],
+          'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
           'dispositivo_id': local['dispositivo_id'] ?? dispositivoId,
           'created_at': local['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
         };
@@ -647,11 +713,11 @@ class ServicioSincronizacion {
             : 'empleado';
         return {
           'uuid': local['uuid'],
-          'codigo_local': local['id'],
+          'codigo_local': local['id'] ?? local['codigo_local'],
           'nombre': local['nombre'],
           'rol': rolNorm,
-          'auth_user_id': local['auth_user_id'],
-          'activo': local['activo'] == null || local['activo'] == 1,
+          'auth_user_id': _nullSiVacio(local['auth_user_id']),
+          'activo': local['activo'] == null || local['activo'] == 1 || local['activo'] == true,
           'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
           'deleted_at': local['deleted_at'],
         };
@@ -669,9 +735,14 @@ class ServicioSincronizacion {
     return _mapearFilaLocalASupabase(tabla, payload, dispositivoId);
   }
 
-  Map<String, dynamic> _mapearSupabaseAProductoLocal(Map<String, dynamic> remoto) {
-    final String imgUrl = remoto['imagen_url']?.toString() ?? '';
-    final String thumbUrl = remoto['miniatura_url']?.toString() ?? '';
+  Map<String, dynamic> _mapearSupabaseAProductoLocal(
+    Map<String, dynamic> remoto, {
+    Map<String, dynamic>? localExistente,
+  }) {
+    final String rawImgUrl = remoto['imagen_url']?.toString().trim() ?? '';
+    final String rawThumbUrl = remoto['miniatura_url']?.toString().trim() ?? '';
+    final String imgUrl = _esUrlRemotaOAsset(rawImgUrl) ? rawImgUrl : '';
+    final String thumbUrl = _esUrlRemotaOAsset(rawThumbUrl) ? rawThumbUrl : '';
     String imagenesStr = '';
     if (imgUrl.isNotEmpty && thumbUrl.isNotEmpty && imgUrl != thumbUrl) {
       imagenesStr = '$imgUrl,$thumbUrl';
@@ -681,15 +752,49 @@ class ServicioSincronizacion {
       imagenesStr = thumbUrl;
     }
 
-    // Pre-cacheo de miniatura en segundo plano para disponibilidad inmediata sin conexión
-    final urlParaCache = thumbUrl.isNotEmpty ? thumbUrl : imgUrl;
+    final String imagenesPrevias =
+        localExistente?['imagenes']?.toString().trim() ?? '';
+    final bool tienePendienteLocal =
+        (localExistente?['is_synced'] as num?)?.toInt() == 0;
+    final bool localTieneArchivoSinSubir = imagenesPrevias.isNotEmpty &&
+        imagenesPrevias
+            .split(',')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .any((r) => !_esUrlRemotaOAsset(r));
+
     final uuid = remoto['uuid']?.toString() ?? '';
-    if (urlParaCache.isNotEmpty && uuid.isNotEmpty) {
-      ServicioAlmacenamientoImagenes.instancia.cachearImagenRemota(
-        url: urlParaCache,
-        productoUuid: uuid,
-        esMiniatura: true,
-      ).ignore();
+    if (tienePendienteLocal && localTieneArchivoSinSubir && imagenesStr.isEmpty) {
+      imagenesStr = imagenesPrevias;
+    } else {
+      final bool imagenCambio =
+          imagenesPrevias.isNotEmpty && imagenesPrevias != imagenesStr;
+      if (imagenCambio && imagenesStr.isEmpty && uuid.isNotEmpty) {
+        ServicioAlmacenamientoImagenes.instancia
+            .limpiarImagenLocal(uuid, eliminarColaPendiente: false)
+            .ignore();
+      } else {
+        // Pre-cacheo acotado de miniatura en segundo plano para disponibilidad inmediata sin conexión
+        final urlParaCache = thumbUrl.isNotEmpty ? thumbUrl : imgUrl;
+        if (urlParaCache.isNotEmpty && uuid.isNotEmpty) {
+          if (imagenCambio) {
+            ServicioAlmacenamientoImagenes.instancia
+                .limpiarImagenLocal(uuid, eliminarColaPendiente: false)
+                .then((_) {
+              ServicioAlmacenamientoImagenes.instancia.encolarPrecargaMiniatura(
+                uuid: uuid,
+                url: urlParaCache,
+                forzar: true,
+              );
+            }).ignore();
+          } else {
+            ServicioAlmacenamientoImagenes.instancia.encolarPrecargaMiniatura(
+              uuid: uuid,
+              url: urlParaCache,
+            );
+          }
+        }
+      }
     }
 
     return {
@@ -699,7 +804,7 @@ class ServicioSincronizacion {
       'notas': remoto['notas_botanicas'] ?? '',
       'precioVenta': (remoto['precio_venta'] as num?)?.toDouble() ?? 0.0,
       'costo': (remoto['costo'] as num?)?.toDouble() ?? 0.0,
-      'cantidadEnInventario': (remoto['stock'] as num?)?.toInt() ?? 0,
+      'cantidadEnInventario': (((remoto['stock'] as num?)?.toInt() ?? 0)).clamp(0, 999999),
       'umbralStockCritico': (remoto['umbral_stock_critico'] as num?)?.toInt() ?? 5,
       'tipo': remoto['tipo'] ?? 'planta',
       'imagenes': imagenesStr,

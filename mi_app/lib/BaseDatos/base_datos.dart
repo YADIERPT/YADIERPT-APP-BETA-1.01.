@@ -81,6 +81,22 @@ class BaseDeDatos {
       }
     }
 
+    // Saneamiento defensivo: Asegurar que ningún producto tenga stock negativo en SQLite
+    try {
+      await dbInstancia.execute(
+        'UPDATE productos SET cantidadEnInventario = 0 WHERE cantidadEnInventario < 0',
+      );
+    } catch (_) {}
+
+    // Saneamiento defensivo: Reparar artículos_venta con precioUnitario NULL o 0
+    // para que el PUSH no falle por NOT NULL constraint en Supabase.
+    // Estos registros quedaron corruptos antes de que el modelo garantizara el precio.
+    try {
+      await dbInstancia.execute(
+        'UPDATE articulos_venta SET precioUnitario = 0.0 WHERE precioUnitario IS NULL',
+      );
+    } catch (_) {}
+
     // Asegurar columnas de Supabase Auth y estado en colaboradores (Fase 4)
     try {
       await _agregarColumnaSiNoExiste(dbInstancia, 'colaboradores', 'auth_user_id', 'TEXT');
@@ -111,18 +127,7 @@ class BaseDeDatos {
 
     // Asegurar tabla cola_imagenes para sincronización en segundo plano de Storage (Fase 6)
     try {
-      await dbInstancia.execute('''
-        CREATE TABLE IF NOT EXISTS cola_imagenes (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          producto_uuid TEXT NOT NULL,
-          ruta_local_principal TEXT NOT NULL,
-          ruta_local_miniatura TEXT NOT NULL,
-          intentos INTEGER NOT NULL DEFAULT 0,
-          ultimo_error TEXT,
-          created_at TEXT NOT NULL
-        )
-      ''');
-      await dbInstancia.execute('CREATE INDEX IF NOT EXISTS idx_cola_img_producto ON cola_imagenes (producto_uuid)');
+      await _asegurarTablaColaImagenes(dbInstancia);
     } catch (_) {}
 
     return dbInstancia;
@@ -498,18 +503,7 @@ class BaseDeDatos {
       await db.execute('CREATE INDEX IF NOT EXISTS idx_cola_sync_created ON cola_sincronizacion (created_at ASC)');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_cola_sync_registro ON cola_sincronizacion (tabla, registro_uuid)');
 
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS cola_imagenes (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          producto_uuid TEXT NOT NULL,
-          ruta_local_principal TEXT NOT NULL,
-          ruta_local_miniatura TEXT NOT NULL,
-          intentos INTEGER NOT NULL DEFAULT 0,
-          ultimo_error TEXT,
-          created_at TEXT NOT NULL
-        )
-      ''');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_cola_img_producto ON cola_imagenes (producto_uuid)');
+      await _asegurarTablaColaImagenes(db);
 
       await db.execute('''
         CREATE TABLE IF NOT EXISTS config_sync (
@@ -850,6 +844,24 @@ class BaseDeDatos {
     await _crearEsquema(db, version);
   }
 
+  /// Crea la tabla e índice `cola_imagenes` si aún no existen.
+  static Future<void> _asegurarTablaColaImagenes(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cola_imagenes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        producto_uuid TEXT NOT NULL,
+        ruta_local_principal TEXT NOT NULL,
+        ruta_local_miniatura TEXT NOT NULL,
+        intentos INTEGER NOT NULL DEFAULT 0,
+        ultimo_error TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_cola_img_producto ON cola_imagenes (producto_uuid)',
+    );
+  }
+
   static Future<void> _agregarColumnaSiNoExiste(
     DatabaseExecutor db,
     String tabla,
@@ -1151,6 +1163,8 @@ class BaseDeDatos {
     await db.execute('CREATE INDEX IF NOT EXISTS idx_cola_sync_created ON cola_sincronizacion (created_at ASC)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_cola_sync_registro ON cola_sincronizacion (tabla, registro_uuid)');
 
+    await _asegurarTablaColaImagenes(db);
+
     await db.execute('''
       CREATE TABLE IF NOT EXISTS config_sync (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1298,6 +1312,7 @@ class BaseDeDatos {
   }
 
   /// Calcula el stock disponible de un producto sumando todos sus movimientos (Append-Only)
+  /// Aplica cota inferior en cero para blindar la UI contra desalineaciones de inventario inicial.
   Future<int> calcularStockDesdeMovimientos(
     String productoUuid, {
     DatabaseExecutor? executor,
@@ -1307,7 +1322,8 @@ class BaseDeDatos {
       'SELECT COALESCE(SUM(cantidad), 0) as total FROM movimientos_inventario WHERE producto_uuid = ?',
       [productoUuid],
     );
-    return (res.first['total'] as num?)?.toInt() ?? 0;
+    final total = (res.first['total'] as num?)?.toInt() ?? 0;
+    return total < 0 ? 0 : total;
   }
 
   /// Registra un movimiento de existencias dentro o fuera de una transacción ACID

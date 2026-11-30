@@ -9,6 +9,7 @@ import '../Controladores/controlador_inventario.dart';
 import '../Modelos/producto.dart';
 import '../Tema/app_theme.dart';
 import '../Constantes/limites.dart';
+import '../Servicios/servicio_almacenamiento_imagenes.dart';
 import '../Servicios/servicio_imagen.dart';
 import '../Servicios/motor_feedback.dart';
 import '../Utilidades/formateador.dart';
@@ -33,6 +34,7 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
   String? rutaImagen;
   String? tipoSeleccionado;
   String? errorTipo;
+  bool _guardando = false;
 
   @override
   void initState() {
@@ -125,6 +127,7 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
   }
 
   void _guardarProducto() async {
+    if (_guardando) return;
     final formValido = _formKey.currentState!.validate();
     if (tipoSeleccionado == null) {
       setState(() {
@@ -135,8 +138,18 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
 
     if (formValido) {
       _formKey.currentState!.save();
+      setState(() => _guardando = true);
       try {
         final nuevoUuid = const Uuid().v4();
+        List<String> imagenesFinales = [];
+        if (rutaImagen != null && rutaImagen!.trim().isNotEmpty) {
+          imagenesFinales = await ServicioAlmacenamientoImagenes.instancia
+              .prepararImagenParaProducto(
+            rutaOriginal: rutaImagen!.trim(),
+            productoUuid: nuevoUuid,
+          );
+        }
+
         final nuevo = Producto(
           id: nuevoUuid,
           uuid: nuevoUuid,
@@ -145,7 +158,7 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
           precioVenta: precioVenta > 0 ? precioVenta : costo,
           costo: costo,
           cantidadEnInventario: cantidad,
-          imagenes: rutaImagen != null ? [rutaImagen!] : [],
+          imagenes: imagenesFinales,
           notas: notas,
         );
         await widget.controladorInventario.agregarProducto(nuevo);
@@ -157,6 +170,7 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
       } catch (e) {
         debugPrint('NuevoLoteVista: Error al guardar producto: $e');
         if (mounted) {
+          setState(() => _guardando = false);
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text('Error al guardar el producto: $e'),
@@ -217,6 +231,7 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
                                   File(rutaImagen!),
                                   fit: BoxFit.cover,
                                   width: double.infinity,
+                                  cacheWidth: 600,
                                   errorBuilder: (c, e, s) => Column(
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
@@ -608,14 +623,23 @@ class _NuevoLoteVistaState extends State<NuevoLoteVista> {
                           ),
                           elevation: 0,
                         ),
-                        onPressed: _guardarProducto,
-                        child: const Text(
-                          'Guardar Producto',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
+                        onPressed: _guardando ? null : _guardarProducto,
+                        child: _guardando
+                            ? const SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.5,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Text(
+                                'Guardar Producto',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
                       ),
                     ),
                   ],

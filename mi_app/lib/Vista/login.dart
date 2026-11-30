@@ -4,11 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../Tema/app_theme.dart';
 import 'inicio.dart';
-import 'Widgets/app_logo.dart';
 import 'Widgets/logo_biznaga.dart';
-import '../Controladores/controlador_inicio.dart';
-import '../Controladores/controlador_inventario.dart';
-import '../Controladores/controlador_ventas.dart';
 import '../Controladores/controlador_autenticacion.dart';
 import '../Controladores/controlador_biometrico.dart';
 import '../Servicios/secure_storage_service.dart';

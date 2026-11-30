@@ -13,14 +13,15 @@ import 'hardware_vista.dart';
 import 'sincronizacion_vista.dart';
 import 'Widgets/verificacion_seguridad_sheet.dart';
 import 'Widgets/role_guard.dart';
-import 'Widgets/app_logo.dart';
 import 'Widgets/logo_biznaga.dart';
+import 'Widgets/dialogo_actualizacion_app.dart';
 import '../Controladores/controlador_ventas.dart';
 import '../Controladores/controlador_cuentas_por_cobrar.dart';
 import '../Controladores/controlador_autenticacion.dart';
 import '../Controladores/controlador_biometrico.dart';
 import '../Controladores/controlador_hardware.dart';
 import '../Controladores/controlador_sincronizacion.dart';
+import '../Controladores/controlador_actualizacion.dart';
 import '../Modelos/colaborador.dart';
 
 class PerfilVista extends StatefulWidget {
@@ -176,6 +177,10 @@ class _PerfilVistaState extends State<PerfilVista> {
     final cAuth = context.watch<ControladorAutenticacion>();
     final cBiometrico = context.watch<ControladorBiometrico>();
     final controladorPerfil = _obtenerControladorPerfil();
+    ControladorActualizacion? cActualizacion;
+    try {
+      cActualizacion = context.watch<ControladorActualizacion>();
+    } catch (_) {}
 
     return AnimatedBuilder(
       animation: Listenable.merge([
@@ -465,12 +470,31 @@ class _PerfilVistaState extends State<PerfilVista> {
                 ),
               ),
               _buildListTile(
+                cActualizacion?.hayActualizacionDisponible == true
+                    ? Icons.system_update_rounded
+                    : Icons.system_update_alt_outlined,
+                'Actualización de la App',
+                cActualizacion?.hayActualizacionDisponible == true
+                    ? 'Nueva versión v${cActualizacion!.actualizacionDisponible!.etiquetaVersion} disponible'
+                    : 'Versión ${cActualizacion?.versionLocal.etiqueta ?? '1.0.0+1'} · Buscar actualización',
+                iconBgColor: cActualizacion?.hayActualizacionDisponible == true
+                    ? AppColors.subtleGreen
+                    : AppColors.primaryContainer,
+                iconColor: cActualizacion?.hayActualizacionDisponible == true
+                    ? AppColors.brightGreen
+                    : AppColors.primary,
+                onTap: () => DialogoActualizacionApp.mostrar(context),
+              ),
+              _buildListTile(
                 Icons.help_outline,
                 'Soporte y Ayuda',
-                'Acerca de Planteapp / Versión 1.0.0',
+                'Acerca de Planteapp / Versión ${cActualizacion?.versionLocal.versionName ?? '1.0.0'}',
                 iconBgColor: AppColors.subtleTurquoise,
                 iconColor: AppColors.turquoise,
-                onTap: () => mostrarDialogoSoporte(context),
+                onTap: () => mostrarDialogoSoporte(
+                  context,
+                  versionTexto: cActualizacion?.versionLocal.etiqueta ?? '1.0.0',
+                ),
               ),
 
               const SizedBox(height: 24),
@@ -673,8 +697,11 @@ class _PerfilVistaState extends State<PerfilVista> {
   }
 }
 
-/// Muestra el panel corporativo y adaptativo de Soporte y Ayuda de Planteapp (Versión 1.0.0).
-void mostrarDialogoSoporte(BuildContext context) {
+/// Muestra el panel corporativo y adaptativo de Soporte y Ayuda de Planteapp.
+void mostrarDialogoSoporte(
+  BuildContext context, {
+  String versionTexto = '1.0.0',
+}) {
   showDialog(
     context: context,
     barrierDismissible: true,
@@ -743,7 +770,7 @@ void mostrarDialogoSoporte(BuildContext context) {
                           ),
                           const SizedBox(width: 6),
                           Text(
-                            'Versión: 1.0.0 Oficial (Biznaga Kíix)',
+                            'Versión: $versionTexto (Biznaga Kíix)',
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,

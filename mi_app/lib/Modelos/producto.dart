@@ -26,7 +26,7 @@ class Producto {
     this.notas = '',
     required this.precioVenta,
     required this.costo,
-    this.cantidadEnInventario = 0,
+    int cantidadEnInventario = 0,
     this.umbralStockCritico = 5,
     this.tipo = 'planta',
     List<String>? imagenes,
@@ -37,6 +37,7 @@ class Producto {
     this.syncEstado = 'pendiente',
     this.dispositivoId,
   })  : uuid = (uuid != null && uuid.isNotEmpty) ? uuid : const Uuid().v4(),
+        cantidadEnInventario = cantidadEnInventario < 0 ? 0 : cantidadEnInventario,
         imagenes = imagenes ?? [];
 
   bool get esStockCritico => cantidadEnInventario <= umbralStockCritico;
@@ -77,18 +78,24 @@ class Producto {
       costo: (map['costo'] as num?)?.toDouble() ??
           (map['costo_unitario'] as num?)?.toDouble() ??
           0.0,
-      cantidadEnInventario: (map['cantidadEnInventario'] as num?)?.toInt() ??
-          (map['stock'] as num?)?.toInt() ??
-          (map['cantidad'] as num?)?.toInt() ??
-          0,
+      cantidadEnInventario: (((map['cantidadEnInventario'] as num?)?.toInt() ??
+              (map['stock'] as num?)?.toInt() ??
+              (map['cantidad'] as num?)?.toInt() ??
+              0))
+          .clamp(0, 999999),
       umbralStockCritico: (map['umbralStockCritico'] as num?)?.toInt() ??
           (map['umbral_stock_critico'] as num?)?.toInt() ??
           5,
       tipo: (map['tipo']?.toString().toLowerCase() == 'articulo')
           ? 'articulo'
           : 'planta',
-      imagenes: map['imagenes'] != null && map['imagenes'].toString().isNotEmpty
-          ? map['imagenes'].toString().split(',')
+      imagenes: map['imagenes'] != null && map['imagenes'].toString().trim().isNotEmpty
+          ? map['imagenes']
+              .toString()
+              .split(',')
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList()
           : [],
       activo: map['activo'] == null
           ? true
@@ -126,7 +133,7 @@ class Producto {
       notas: notas ?? this.notas,
       precioVenta: precioVenta ?? this.precioVenta,
       costo: costo ?? this.costo,
-      cantidadEnInventario: cantidadEnInventario ?? this.cantidadEnInventario,
+      cantidadEnInventario: (cantidadEnInventario ?? this.cantidadEnInventario).clamp(0, 999999),
       umbralStockCritico: umbralStockCritico ?? this.umbralStockCritico,
       tipo: tipo ?? this.tipo,
       imagenes: imagenes ?? List.from(this.imagenes),

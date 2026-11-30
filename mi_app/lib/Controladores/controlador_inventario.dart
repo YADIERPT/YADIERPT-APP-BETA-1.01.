@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import '../Modelos/producto.dart';
 import '../Modelos/movimiento_inventario.dart';
 import '../BaseDatos/base_datos.dart';
+import '../Servicios/servicio_almacenamiento_imagenes.dart';
 import '../Servicios/sync_service.dart';
 
 /// Controlador reactivo de inventario para Planteapp.
@@ -174,8 +175,8 @@ class ControladorInventario extends ChangeNotifier {
       ordenarProductosJerarquico(_productos);
       notifyListeners();
 
-      // Disparar sincronización en segundo plano hacia Supabase
-      SyncService.instancia.pushLocalChanges().ignore();
+      // Disparar sincronización en segundo plano: subir imágenes primero y luego datos
+      SyncService.instancia.pushConImagenes().ignore();
     } catch (e, stack) {
       debugPrint('ControladorInventario.agregarProducto: Error crítico al guardar en SQLite: $e\n$stack');
       _productos.removeWhere((p) => p.id == nuevoProducto.id);
@@ -352,7 +353,16 @@ class ControladorInventario extends ChangeNotifier {
   ) async {
     final producto = obtenerProducto(productoId);
     if (producto != null) {
-      producto.agregarImagen(rutaImagen);
+      final rutasPreparadas = await ServicioAlmacenamientoImagenes.instancia
+          .prepararImagenParaProducto(
+        rutaOriginal: rutaImagen,
+        productoUuid: producto.uuid,
+      );
+      if (rutasPreparadas.isNotEmpty) {
+        producto.imagenes = rutasPreparadas;
+      } else {
+        producto.agregarImagen(rutaImagen);
+      }
       await _actualizarProducto(producto);
     } else {
       throw Exception('Producto no encontrado');
@@ -375,6 +385,12 @@ class ControladorInventario extends ChangeNotifier {
   Future<void> actualizarProductoCompleto(Producto productoActualizado) async {
     final index = _productos.indexWhere((p) => p.id == productoActualizado.id);
     if (index != -1) {
+      if (productoActualizado.cantidadEnInventario < 0) {
+        productoActualizado.cantidadEnInventario = 0;
+      }
+      productoActualizado.isSynced = false;
+      productoActualizado.syncEstado = 'pendiente';
+      productoActualizado.updatedAt = DateTime.now().toUtc().toIso8601String();
       final anterior = _productos[index];
       final diff = productoActualizado.cantidadEnInventario - anterior.cantidadEnInventario;
       _productos[index] = productoActualizado;
@@ -398,7 +414,7 @@ class ControladorInventario extends ChangeNotifier {
         }
       });
       notifyListeners();
-      SyncService.instancia.pushLocalChanges().ignore();
+      SyncService.instancia.pushConImagenes().ignore();
     } else {
       throw Exception('Producto no encontrado');
     }
@@ -424,9 +440,10 @@ class ControladorInventario extends ChangeNotifier {
   ) async {
     final producto = obtenerProducto(productoId);
     if (producto != null) {
+      final int cantidadSaneada = nuevaCantidad < 0 ? 0 : nuevaCantidad;
       final int anterior = producto.cantidadEnInventario;
-      final int diff = nuevaCantidad - anterior;
-      producto.cantidadEnInventario = nuevaCantidad;
+      final int diff = cantidadSaneada - anterior;
+      producto.cantidadEnInventario = cantidadSaneada;
       producto.umbralStockCritico = nuevoUmbral;
       ordenarProductosJerarquico(_productos);
       final db = await BaseDeDatos.instancia.database;
@@ -455,6 +472,9 @@ class ControladorInventario extends ChangeNotifier {
   }
 
   Future<void> _actualizarProducto(Producto producto) async {
+    producto.isSynced = false;
+    producto.syncEstado = 'pendiente';
+    producto.updatedAt = DateTime.now().toUtc().toIso8601String();
     final db = await BaseDeDatos.instancia.database;
     await db.update(
       'productos',
@@ -463,7 +483,7 @@ class ControladorInventario extends ChangeNotifier {
       whereArgs: [producto.id],
     );
     notifyListeners();
-    SyncService.instancia.pushLocalChanges().ignore();
+    SyncService.instancia.pushConImagenes().ignore();
   }
 
   List<Producto> buscarProductos(String consulta) {

@@ -3,14 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../Tema/app_theme.dart';
-import 'Widgets/app_logo.dart';
 import 'Widgets/logo_biznaga.dart';
 import 'login.dart';
 import 'inicio.dart';
 import '../Servicios/secure_storage_service.dart';
-import '../Controladores/controlador_inicio.dart';
-import '../Controladores/controlador_inventario.dart';
-import '../Controladores/controlador_ventas.dart';
 import '../Controladores/controlador_autenticacion.dart';
 
 /// Pantalla de presentación (Splash Screen) con animación sutil de entrada,

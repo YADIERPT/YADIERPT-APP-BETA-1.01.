@@ -7,7 +7,6 @@ import '../BaseDatos/base_datos.dart';
 import '../Modelos/abono.dart';
 import '../Modelos/finanzas.dart';
 import '../Modelos/venta.dart';
-import '../Servicios/servicio_ticket_pdf.dart';
 import 'controlador_finanzas.dart';
 import 'controlador_ventas.dart';
 

@@ -7,9 +7,11 @@ import '../../Modelos/colaborador.dart';
 import '../../Modelos/producto.dart';
 import '../../Tema/app_theme.dart';
 import '../../Constantes/limites.dart';
+import '../../Servicios/servicio_almacenamiento_imagenes.dart';
 import '../../Servicios/servicio_imagen.dart';
 import '../../Servicios/motor_feedback.dart';
 import '../../Utilidades/formateador.dart';
+import 'imagen_producto_widget.dart';
 
 class EditarProductoSheet extends StatefulWidget {
   final Producto producto;
@@ -44,6 +46,7 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
   late String _tipo;
   String? _nuevaRutaImagen;
   bool _imagenEliminada = false;
+  bool _guardando = false;
   String? _errorNombre;
 
   @override
@@ -146,24 +149,18 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
         File(_nuevaRutaImagen!),
         fit: BoxFit.cover,
         width: double.infinity,
+        cacheWidth: 600,
         errorBuilder: (c, e, s) => _buildPlaceholder(),
       );
     }
     if (!_imagenEliminada && widget.producto.imagenes.isNotEmpty) {
-      final img = widget.producto.imagenes.first;
-      if (img.startsWith('assets/')) {
-        return Image.asset(
-          img,
-          fit: BoxFit.cover,
-          width: double.infinity,
-          errorBuilder: (c, e, s) => _buildPlaceholder(),
-        );
-      }
-      return Image.file(
-        File(img),
-        fit: BoxFit.cover,
+      return ImagenProductoWidget(
+        producto: widget.producto,
+        usarMiniatura: false,
         width: double.infinity,
-        errorBuilder: (c, e, s) => _buildPlaceholder(),
+        height: double.infinity,
+        fit: BoxFit.cover,
+        placeholder: _buildPlaceholder(),
       );
     }
     return _buildPlaceholder();
@@ -188,6 +185,7 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
   }
 
   Future<void> _guardarCambios() async {
+    if (_guardando) return;
     final formValido = _formKey.currentState?.validate() ?? false;
     if (!formValido) return;
 
@@ -210,29 +208,40 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
     final precioVenta = double.tryParse(_precioVentaCtrl.text) ?? 0.0;
     final costo = double.tryParse(_costoCtrl.text) ?? 0.0;
 
-    List<String> imagenesFinales;
-    if (_nuevaRutaImagen != null && _nuevaRutaImagen!.isNotEmpty) {
-      imagenesFinales = [_nuevaRutaImagen!];
-    } else if (_imagenEliminada) {
-      imagenesFinales = [];
-    } else {
-      imagenesFinales = List<String>.from(widget.producto.imagenes);
-    }
-
-    final productoActualizado = Producto(
-      id: widget.producto.id,
-      nombre: nombreTrim,
-      tipo: _tipo,
-      precioVenta: precioVenta,
-      costo: costo,
-      cantidadEnInventario: widget.producto.cantidadEnInventario,
-      umbralStockCritico: widget.producto.umbralStockCritico,
-      imagenes: imagenesFinales,
-      notas: _notasCtrl.text.trim(),
-      activo: widget.producto.activo,
-    );
+    setState(() => _guardando = true);
 
     try {
+      List<String> imagenesFinales;
+      if (_nuevaRutaImagen != null && _nuevaRutaImagen!.trim().isNotEmpty) {
+        await ServicioAlmacenamientoImagenes.instancia.limpiarImagenLocal(
+          widget.producto.uuid,
+        );
+        imagenesFinales = await ServicioAlmacenamientoImagenes.instancia
+            .prepararImagenParaProducto(
+          rutaOriginal: _nuevaRutaImagen!.trim(),
+          productoUuid: widget.producto.uuid,
+        );
+      } else if (_imagenEliminada) {
+        await ServicioAlmacenamientoImagenes.instancia.limpiarImagenLocal(
+          widget.producto.uuid,
+        );
+        imagenesFinales = [];
+      } else {
+        imagenesFinales = List<String>.from(widget.producto.imagenes);
+      }
+
+      final productoActualizado = widget.producto.copyWith(
+        nombre: nombreTrim,
+        tipo: _tipo,
+        precioVenta: precioVenta,
+        costo: costo,
+        imagenes: imagenesFinales,
+        notas: _notasCtrl.text.trim(),
+        isSynced: false,
+        syncEstado: 'pendiente',
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      );
+
       await widget.controladorInventario.actualizarProductoCompleto(
         productoActualizado,
       );
@@ -243,6 +252,7 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
       }
     } catch (e) {
       if (mounted) {
+        setState(() => _guardando = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Error al guardar: $e')),
         );
@@ -669,7 +679,7 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: ElevatedButton(
-                        onPressed: _guardarCambios,
+                        onPressed: _guardando ? null : _guardarCambios,
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.primary,
                           foregroundColor: Colors.white,
@@ -679,10 +689,19 @@ class _EditarProductoSheetState extends State<EditarProductoSheet> {
                           ),
                           elevation: 0,
                         ),
-                        child: const Text(
-                          'Guardar Cambios',
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
+                        child: _guardando
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Text(
+                                'Guardar Cambios',
+                                style: TextStyle(fontWeight: FontWeight.bold),
+                              ),
                       ),
                     ),
                   ],

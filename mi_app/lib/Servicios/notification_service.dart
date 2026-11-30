@@ -105,7 +105,7 @@ class NotificationService {
       );
 
       await _localNotifications.initialize(
-        initSettings,
+        settings: initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse response) {
           if (response.payload != null && response.payload!.isNotEmpty) {
             try {
@@ -226,6 +226,7 @@ class NotificationService {
   Future<String?> obtenerTokenDispositivo() async {
     if (_messaging == null) return null;
     try {
+      // ignore: deprecated_member_use
       final token = await _messaging!.getToken();
       debugPrint('NotificationService: FCM Token: $token');
       return token;
@@ -283,10 +284,10 @@ class NotificationService {
 
     try {
       await _localNotifications.show(
-        id,
-        titulo,
-        cuerpo,
-        notificationDetails,
+        id: id,
+        title: titulo,
+        body: cuerpo,
+        notificationDetails: notificationDetails,
         payload: payload,
       );
     } catch (e) {

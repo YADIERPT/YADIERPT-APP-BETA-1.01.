@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../Controladores/controlador_inicio.dart';
 import '../Controladores/controlador_inventario.dart';
-import '../Controladores/controlador_ventas.dart';
 import '../Controladores/controlador_autenticacion.dart';
+import '../Controladores/controlador_actualizacion.dart';
 import '../Modelos/colaborador.dart';
 import '../Tema/app_theme.dart';
 import '../Tema/isometric_cube_icon.dart';
@@ -515,6 +514,47 @@ class _InicioVistaState extends State<InicioVista> {
     bool isLandscape,
   ) {
     bool estaActivo = _indiceActual == indice;
+    bool mostrarBadgeUpdate = false;
+    if (indice == 3) {
+      try {
+        mostrarBadgeUpdate =
+            context.watch<ControladorActualizacion>().hayActualizacionDisponible;
+      } catch (_) {}
+    }
+
+    final Widget iconoWidget = indice == 2
+        ? IsometricCubeIcon(
+            size: isLandscape ? 18 : 22,
+            color: estaActivo ? AppColors.primary : AppColors.textSecondary,
+            strokeWidth: 1.8,
+          )
+        : Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Icon(
+                estaActivo ? iconoActivo : iconoNormal,
+                color: estaActivo
+                    ? AppColors.primary
+                    : AppColors.textSecondary,
+                size: isLandscape ? 18 : 22,
+              ),
+              if (mostrarBadgeUpdate)
+                Positioned(
+                  right: -2,
+                  top: -2,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: AppColors.brightGreen,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: AppColors.surface, width: 1.2),
+                    ),
+                  ),
+                ),
+            ],
+          );
+
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -538,21 +578,7 @@ class _InicioVistaState extends State<InicioVista> {
                       : Colors.transparent,
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: indice == 2
-                    ? IsometricCubeIcon(
-                        size: isLandscape ? 18 : 22,
-                        color: estaActivo
-                            ? AppColors.primary
-                            : AppColors.textSecondary,
-                        strokeWidth: 1.8,
-                      )
-                    : Icon(
-                        estaActivo ? iconoActivo : iconoNormal,
-                        color: estaActivo
-                            ? AppColors.primary
-                            : AppColors.textSecondary,
-                        size: isLandscape ? 18 : 22,
-                      ),
+                child: iconoWidget,
               ),
               SizedBox(height: isLandscape ? 1 : 3),
               Text(

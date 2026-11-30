@@ -357,8 +357,13 @@ class ControladorVentas extends ChangeNotifier {
                 ? 'articulo'
                 : 'planta',
             imagenes: fila['p_imagenes'] != null &&
-                    fila['p_imagenes'].toString().isNotEmpty
-                ? fila['p_imagenes'].toString().split(',')
+                    fila['p_imagenes'].toString().trim().isNotEmpty
+                ? fila['p_imagenes']
+                    .toString()
+                    .split(',')
+                    .map((e) => e.trim())
+                    .where((e) => e.isNotEmpty)
+                    .toList()
                 : [],
             activo: fila['p_activo'] == null
                 ? true

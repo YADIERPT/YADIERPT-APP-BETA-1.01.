@@ -1,20 +1,24 @@
 import 'dart:io';
+
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../../Modelos/producto.dart';
-import '../../Tema/app_theme.dart';
-import '../../Tema/app_svg_icons.dart';
 import '../../Servicios/servicio_almacenamiento_imagenes.dart';
+import '../../Tema/app_svg_icons.dart';
+import '../../Tema/app_theme.dart';
 
-/// Widget unificado y resiliente para la renderización de imágenes de productos botánicos (Fase 6).
+/// Widget unificado y optimizado (Anti-OOM / 60 FPS) para imágenes de productos.
 ///
-/// Principios Offline-First:
-/// 1. Prioriza activos locales empaquetados (`assets/`).
-/// 2. Prioriza imágenes en caché local en disco (`imagenes_productos/`) para rendimiento instantáneo sin conexión.
-/// 3. Si la imagen es una URL remota de Supabase Storage y aún no está en caché, la descarga y
-///    resguarda en disco en segundo plano para que las consultas subsecuentes sean 100% offline.
-/// 4. Degradación elegante a ícono botánico SVG temático en caso de ausencia de imagen o fallo de red.
-class ImagenProductoWidget extends StatelessWidget {
+/// Prioridad Offline-First:
+/// 1. Activos empaquetados (`assets/`).
+/// 2. Caché local permanente en disco (`imagenes_productos/`) resuelta de forma
+///    síncrona en memoria sin `FutureBuilder` en cada reconstrucción.
+/// 3. URL remota (Supabase Storage) servida una sola vez con `CachedNetworkImage`
+///    (caché persistente en disco + decodificación acotada `memCacheWidth`/`memCacheHeight`).
+/// 4. Archivo local con existencia memoizada en memoria y decodificación acotada.
+/// 5. Fallback limpio a ícono botánico SVG.
+class ImagenProductoWidget extends StatefulWidget {
   final Producto? producto;
   final List<String>? imagenes;
   final String? productoUuid;
@@ -25,6 +29,8 @@ class ImagenProductoWidget extends StatelessWidget {
   final BoxFit fit;
   final bool usarMiniatura;
   final Widget? placeholder;
+  final int? cacheWidth;
+  final int? cacheHeight;
 
   const ImagenProductoWidget({
     super.key,
@@ -38,177 +44,308 @@ class ImagenProductoWidget extends StatelessWidget {
     this.fit = BoxFit.cover,
     this.usarMiniatura = true,
     this.placeholder,
+    this.cacheWidth,
+    this.cacheHeight,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final List<String> listaImagenes = imagenes ?? producto?.imagenes ?? [];
-    final String uuid = productoUuid ?? producto?.uuid ?? '';
-    final bool planta = producto != null ? producto!.esPlanta : esPlanta;
+  State<ImagenProductoWidget> createState() => _ImagenProductoWidgetState();
+}
 
-    if (listaImagenes.isEmpty || listaImagenes.first.trim().isEmpty) {
+class _ImagenProductoWidgetState extends State<ImagenProductoWidget> {
+  File? _archivoLocalResuelto;
+  bool _resolviendoLocal = false;
+  bool _falloRedIntentado = false;
+  bool _archivoLocalFallo = false;
+  String _claveActual = '';
+  int _revisionResuelta = 0;
+
+  String _normalizarRuta(String ruta) =>
+      ServicioAlmacenamientoImagenes.normalizarRutaLocal(ruta);
+
+  String _resolverRutaCandidata() {
+    final lista = (widget.imagenes ?? widget.producto?.imagenes ?? const [])
+        .map(_normalizarRuta)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (lista.isEmpty) return '';
+    if (widget.usarMiniatura && lista.length > 1) {
+      return lista[1];
+    }
+    return lista.first;
+  }
+
+  String _resolverUuid() => widget.productoUuid ?? widget.producto?.uuid ?? '';
+
+  bool _esUrlRemota(String ruta) =>
+      ruta.startsWith('http://') || ruta.startsWith('https://');
+
+  int _calcularDecodePx(double? dimension, int? explicit, int defecto) {
+    if (explicit != null && explicit > 0) return explicit;
+    if (dimension != null && dimension.isFinite && dimension > 0) {
+      return (dimension * 2)
+          .round()
+          .clamp(96, widget.usarMiniatura ? 320 : 960);
+    }
+    return defecto;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _sincronizarResolucion(forzar: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant ImagenProductoWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sincronizarResolucion();
+  }
+
+  void _sincronizarResolucion({bool forzar = false}) {
+    final servicio = ServicioAlmacenamientoImagenes.instancia;
+    final ruta = _resolverRutaCandidata();
+    final uuid = _resolverUuid();
+    final revision = servicio.obtenerRevisionCache();
+    final nuevaClave = '$uuid|$ruta|${widget.usarMiniatura}|$revision';
+    if (!forzar && nuevaClave == _claveActual) return;
+    _claveActual = nuevaClave;
+    _revisionResuelta = revision;
+    _falloRedIntentado = false;
+    _archivoLocalFallo = false;
+
+    if (ruta.isEmpty || ruta.startsWith('assets/')) {
+      _archivoLocalResuelto = null;
+      _resolviendoLocal = false;
+      return;
+    }
+
+    // 1. Si es ruta local explícita, priorizar confirmación en memoria de esa ruta
+    if (!_esUrlRemota(ruta)) {
+      final estadoMemo = servicio.verificarArchivoLocalEnMemoria(ruta);
+      if (estadoMemo == true) {
+        _archivoLocalResuelto = File(ruta);
+        _resolviendoLocal = false;
+        return;
+      }
+    }
+
+    // 2. Revisión síncrona en caché de disco/memoria por UUID (para URLs remotas o respaldos)
+    if (uuid.isNotEmpty && _esUrlRemota(ruta)) {
+      final cacheSincrono = servicio.obtenerArchivoCacheSincrono(
+        uuid,
+        esMiniatura: widget.usarMiniatura,
+      );
+      if (cacheSincrono != null) {
+        _archivoLocalResuelto = cacheSincrono;
+        _resolviendoLocal = false;
+        return;
+      }
+    }
+
+    // 3. Resolución asíncrona única (solo cuando aún no está memoizada)
+    _archivoLocalResuelto = null;
+    _resolviendoLocal = !_esUrlRemota(ruta);
+    _resolverEnSegundoPlano(nuevaClave, ruta, uuid);
+  }
+
+  Future<void> _resolverEnSegundoPlano(
+    String claveSolicitada,
+    String ruta,
+    String uuid,
+  ) async {
+    final servicio = ServicioAlmacenamientoImagenes.instancia;
+    File? encontrado;
+
+    // 1. Si es ruta local explícita, verificar directamente en disco
+    if (!_esUrlRemota(ruta)) {
+      final existe = await servicio.verificarArchivoLocal(ruta);
+      if (existe) {
+        encontrado = File(ruta);
+      }
+    }
+
+    // 2. Si aún no se resuelve (URL remota o ruta temporal expirada), intentar desde caché por UUID
+    if (encontrado == null && uuid.isNotEmpty) {
+      encontrado = await servicio.obtenerArchivoCache(
+        uuid,
+        esMiniatura: widget.usarMiniatura,
+      );
+    }
+
+    // 3. Si es URL remota y no está cacheada localmente todavía, precargar miniatura para uso offline
+    if (encontrado == null &&
+        _esUrlRemota(ruta) &&
+        uuid.isNotEmpty &&
+        widget.usarMiniatura) {
+      servicio.encolarPrecargaMiniatura(uuid: uuid, url: ruta);
+    }
+
+    if (!mounted || claveSolicitada != _claveActual) return;
+
+    setState(() {
+      _archivoLocalResuelto = encontrado;
+      _resolviendoLocal = false;
+    });
+  }
+
+  Future<void> _intentarRespaldoHttpDirecto(
+    String claveSolicitada,
+    String url,
+    String uuid,
+  ) async {
+    final servicio = ServicioAlmacenamientoImagenes.instancia;
+    File? archivo;
+    if (uuid.isNotEmpty) {
+      archivo = await servicio.cachearImagenRemota(
+        url: url,
+        productoUuid: uuid,
+        esMiniatura: widget.usarMiniatura,
+      );
+      if (archivo == null && !widget.usarMiniatura) {
+        archivo = await servicio.obtenerArchivoCache(uuid, esMiniatura: true);
+      }
+    }
+    if (!mounted || claveSolicitada != _claveActual || archivo == null) return;
+    setState(() {
+      _archivoLocalResuelto = archivo;
+      _resolviendoLocal = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ruta = _resolverRutaCandidata();
+    final uuid = _resolverUuid();
+    final bool planta = widget.producto?.esPlanta ?? widget.esPlanta;
+    final int defectoDecode = widget.usarMiniatura ? 300 : 900;
+    final int decodeW =
+        _calcularDecodePx(widget.width, widget.cacheWidth, defectoDecode);
+
+    if (ruta.isEmpty) {
       return _envolverConBorde(_construirPlaceholder(planta));
     }
 
-    // Si se solicita miniatura y el producto tiene la versión reducida (índice 1)
-    String rutaCandidata = listaImagenes.first.trim();
-    if (usarMiniatura && listaImagenes.length > 1 && listaImagenes[1].trim().isNotEmpty) {
-      rutaCandidata = listaImagenes[1].trim();
-    }
-
-    // 1. Activos locales del bundle (assets/)
-    if (rutaCandidata.startsWith('assets/')) {
+    // 1. Activos locales empaquetados (assets/)
+    if (ruta.startsWith('assets/')) {
       return _envolverConBorde(
         Image.asset(
-          rutaCandidata,
-          width: width,
-          height: height,
-          fit: fit,
-          errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
+          ruta,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          cacheWidth: decodeW,
+          gaplessPlayback: true,
+          errorBuilder: (_, _, _) => _construirPlaceholder(planta),
         ),
       );
     }
 
-    // 1b. Consulta rápida síncrona en caché de disco (rendimiento instantáneo 60 FPS)
-    if (uuid.isNotEmpty) {
-      final archivoSincrono = ServicioAlmacenamientoImagenes.instancia
-          .obtenerArchivoCacheSincrono(uuid, esMiniatura: usarMiniatura);
-      if (archivoSincrono != null) {
-        return _envolverConBorde(
-          Image.file(
-            archivoSincrono,
-            width: width,
-            height: height,
-            fit: fit,
-            errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
-          ),
-        );
-      }
-    }
-
-    // 2. URLs remotas (Supabase Storage: http:// o https://)
-    if (rutaCandidata.startsWith('http://') || rutaCandidata.startsWith('https://')) {
+    // 2. Archivo local o caché en disco ya resuelto (0ms desde disco)
+    final archivo = _archivoLocalResuelto;
+    if (archivo != null && !_archivoLocalFallo) {
+      final claveCapture = _claveActual;
       return _envolverConBorde(
-        FutureBuilder<File?>(
-          future: ServicioAlmacenamientoImagenes.instancia.obtenerArchivoCache(
-            uuid,
-            esMiniatura: usarMiniatura,
-          ),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return _construirPlaceholder(planta);
+        Image.file(
+          archivo,
+          key: ValueKey('file_${archivo.path}_$_revisionResuelta'),
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          cacheWidth: decodeW,
+          gaplessPlayback: true,
+          errorBuilder: (_, error, _) {
+            debugPrint('ImagenProductoWidget: Error decodificando archivo ${archivo.path}: $error');
+            if (!_archivoLocalFallo) {
+              Future.microtask(() async {
+                if (_esUrlRemota(ruta) && uuid.isNotEmpty) {
+                  await ServicioAlmacenamientoImagenes.instancia
+                      .limpiarImagenLocal(uuid, eliminarColaPendiente: false);
+                }
+                if (mounted && claveCapture == _claveActual) {
+                  setState(() {
+                    _archivoLocalFallo = true;
+                    _archivoLocalResuelto = null;
+                  });
+                }
+              });
             }
-
-            final archivoCache = snapshot.data;
-            if (archivoCache != null && archivoCache.existsSync() && archivoCache.lengthSync() > 0) {
-              // Servido directamente desde caché local en disco (Offline-First)
-              return Image.file(
-                archivoCache,
-                width: width,
-                height: height,
-                fit: fit,
-                errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
-              );
-            }
-
-            // Descargar de Supabase Storage y guardar en caché local
-            ServicioAlmacenamientoImagenes.instancia.cachearImagenRemota(
-              url: rutaCandidata,
-              productoUuid: uuid,
-              esMiniatura: usarMiniatura,
-            ).ignore();
-
-            return Image.network(
-              rutaCandidata,
-              width: width,
-              height: height,
-              fit: fit,
-              errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
-              loadingBuilder: (context, child, loadingProgress) {
-                if (loadingProgress == null) return child;
-                return Center(
-                  child: SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      value: loadingProgress.expectedTotalBytes != null
-                          ? loadingProgress.cumulativeBytesLoaded /
-                              loadingProgress.expectedTotalBytes!
-                          : null,
-                      color: AppColors.primary,
-                    ),
-                  ),
-                );
-              },
-            );
+            return _construirPlaceholder(planta);
           },
         ),
       );
     }
 
-    // 3. Archivo local en almacenamiento del dispositivo
-    final archivoLocal = File(rutaCandidata);
-    if (archivoLocal.existsSync() && archivoLocal.lengthSync() > 0) {
+    // 3. URL remota de Supabase Storage (CachedNetworkImage + respaldo HttpClient directo)
+    if (_esUrlRemota(ruta)) {
+      final claveCapture = _claveActual;
       return _envolverConBorde(
-        Image.file(
-          archivoLocal,
-          width: width,
-          height: height,
-          fit: fit,
-          errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
+        CachedNetworkImage(
+          key: ValueKey('net_${ruta}_$_revisionResuelta'),
+          imageUrl: ruta,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          memCacheWidth: decodeW,
+          fadeInDuration: const Duration(milliseconds: 120),
+          placeholder: (_, _) => _construirPlaceholder(planta),
+          errorWidget: (_, _, error) {
+            debugPrint('ImagenProductoWidget: Error cargando URL ($ruta): $error');
+            if (!_falloRedIntentado) {
+              _falloRedIntentado = true;
+              Future.microtask(
+                () => _intentarRespaldoHttpDirecto(claveCapture, ruta, uuid),
+              );
+            }
+            return _construirPlaceholder(planta);
+          },
         ),
       );
     }
 
-    // Fallback de contingencia: consultar caché por UUID
+    // 4. Archivo local aún verificándose por primera vez o inexistente
     return _envolverConBorde(
-      FutureBuilder<File?>(
-        future: ServicioAlmacenamientoImagenes.instancia.obtenerArchivoCache(
-          uuid,
-          esMiniatura: usarMiniatura,
-        ),
-        builder: (context, snapshot) {
-          final archivo = snapshot.data;
-          if (archivo != null && archivo.existsSync() && archivo.lengthSync() > 0) {
-            return Image.file(
-              archivo,
-              width: width,
-              height: height,
-              fit: fit,
-              errorBuilder: (_, __, ___) => _construirPlaceholder(planta),
-            );
-          }
-          return _construirPlaceholder(planta);
-        },
-      ),
+      _construirPlaceholder(planta, cargando: _resolviendoLocal),
     );
   }
 
   Widget _envolverConBorde(Widget child) {
-    if (borderRadius != null) {
+    if (widget.borderRadius != null) {
       return ClipRRect(
-        borderRadius: borderRadius!,
+        borderRadius: widget.borderRadius!,
         child: child,
       );
     }
     return child;
   }
 
-  Widget _construirPlaceholder(bool esPlanta) {
-    if (placeholder != null) return placeholder!;
+  Widget _construirPlaceholder(bool esPlanta, {bool cargando = false}) {
+    if (widget.placeholder != null) return widget.placeholder!;
+
+    final double iconSize =
+        (widget.width != null && widget.width!.isFinite && widget.width! < 45)
+            ? 18.0
+            : 28.0;
 
     return Container(
-      width: width,
-      height: height,
+      width: widget.width,
+      height: widget.height,
       color: AppColors.secondarySurface,
-      child: Center(
-        child: SvgIconWidget(
-          esPlanta ? AppSvgIcons.planta : AppSvgIcons.articulo,
-          size: 32,
-          color: AppColors.primary,
-        ),
-      ),
+      alignment: Alignment.center,
+      child: cargando
+          ? SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: AppColors.primary.withValues(alpha: 0.7),
+              ),
+            )
+          : SvgIconWidget(
+              esPlanta ? AppSvgIcons.planta : AppSvgIcons.articulo,
+              size: iconSize,
+              color: AppColors.primary,
+            ),
     );
   }
 }

@@ -21,8 +21,10 @@ import 'Controladores/controlador_biometrico.dart';
 import 'Controladores/controlador_hardware.dart';
 import 'Controladores/controlador_cuentas_por_cobrar.dart';
 import 'Controladores/controlador_sincronizacion.dart';
+import 'Controladores/controlador_actualizacion.dart';
 import 'Servicios/servicio_supabase.dart';
 import 'Servicios/servicio_realtime.dart';
+import 'Servicios/servicio_almacenamiento_imagenes.dart';
 import 'IA/Controladores/controlador_ia_compras.dart';
 
 void main() async {
@@ -50,6 +52,12 @@ void main() async {
   } catch (e, stack) {
     debugPrint('Error al inicializar BaseDeDatos en arranque: $e\n$stack');
   }
+
+  // Pre-inicializar el directorio de caché de imágenes para que el primer frame
+  // ya tenga el directorio resuelto en memoria y obtenerArchivoCacheSincrono funcione.
+  ServicioAlmacenamientoImagenes.instancia
+      .obtenerDirectorioImagenesLocal()
+      .ignore();
 
   final controladorInventario = ControladorInventario();
   final controladorFinanzas = ControladorFinanzas();
@@ -90,6 +98,7 @@ void main() async {
   }
 
   final controladorSincronizacion = ControladorSincronizacion();
+  final controladorActualizacion = ControladorActualizacion();
 
   // Inicializar servicio de Realtime para sincronización multi-dispositivo (Fase 4b)
   ServicioRealtime.instancia.inicializar();
@@ -104,8 +113,12 @@ void main() async {
   try {
     await controladorInicio.inicializarDatosOffline();
     await ThemeManager.instance.inicializar();
+    await ServicioAlmacenamientoImagenes.instancia
+        .obtenerDirectorioImagenesLocal();
     await MotorFeedback.precargar();
     unawaited(MotorFeedback.reproducirStartupUnaVez());
+    await controladorActualizacion.cargarVersionLocal();
+    unawaited(controladorActualizacion.buscarActualizacion(silencioso: true));
   } catch (e, stack) {
     debugPrint('Aviso de inicialización offline: $e\n$stack');
   }
@@ -129,6 +142,7 @@ void main() async {
         ChangeNotifierProvider<ControladorHardware>.value(value: controladorHardware),
         Provider<ControladorBiometrico>.value(value: controladorBiometrico),
         ChangeNotifierProvider<ControladorSincronizacion>.value(value: controladorSincronizacion),
+        ChangeNotifierProvider<ControladorActualizacion>.value(value: controladorActualizacion),
       ],
       child: const ViverApp(),
     ),

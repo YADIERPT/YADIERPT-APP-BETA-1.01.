@@ -53,10 +53,6 @@ class AppLogo extends StatelessWidget {
     this.onTap,
   }) : variant = AppLogoVariant.splash;
 
-  /// Rutas de activos declaradas en pubspec.yaml
-  static const String assetEmblem = 'assets/images/logo_emblem.jpg';
-  static const String assetLogoFull = 'assets/images/logo.jpg';
-
   @override
   Widget build(BuildContext context) {
     final bool isDark = Theme.of(context).brightness == Brightness.dark;

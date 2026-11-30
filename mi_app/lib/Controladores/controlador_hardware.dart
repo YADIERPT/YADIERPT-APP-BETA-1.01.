@@ -7,8 +7,6 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:printing/printing.dart';
 import 'package:sqflite/sqflite.dart';
-import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
 
 import '../BaseDatos/base_datos.dart';
 import '../Modelos/configuracion_hardware.dart';

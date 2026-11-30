@@ -156,10 +156,10 @@ class _InventarioVistaState extends State<InventarioVista> {
     final cIA = context.read<ControladorIACompras>();
     final cVentas = context.read<ControladorVentas>();
 
-    // 1. Ejecutar secuencia completa de sincronización con la nube (Fase 5)
+    // 1. Ejecutar secuencia completa de sincronización con la nube (Imágenes -> Push -> Pull)
     final syncService = SyncService.instancia;
-    final resPush = await syncService.pushLocalChanges();
     final resImages = await syncService.syncImages();
+    final resPush = await syncService.pushLocalChanges();
     final resPull = await syncService.pullCloudChanges();
 
     debugPrint('Inventario [_handleRefresh]: resPush.exitoso=${resPush.exitoso} (error: ${resPush.error})');

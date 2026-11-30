@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 /// Opciones de alineación de texto para el estándar ESC/POS
 enum AlineacionEscPos { izquierda, centro, derecha }
 

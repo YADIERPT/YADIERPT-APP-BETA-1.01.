@@ -70,10 +70,10 @@ class _DashboardVistaState extends State<DashboardVista> {
     final cInv = context.read<ControladorInventario>();
     final cVentas = context.read<ControladorVentas>();
 
-    // 1. Ejecutar ciclo completo de sincronización secuencial en orden estricto (Fase 5)
+    // 1. Ejecutar ciclo completo de sincronización secuencial (Imágenes -> Push -> Pull)
     final syncService = SyncService.instancia;
-    final resPush = await syncService.pushLocalChanges();
     final resImages = await syncService.syncImages();
+    final resPush = await syncService.pushLocalChanges();
     final resPull = await syncService.pullCloudChanges();
 
     debugPrint('Dashboard [_handleRefresh]: resPush.exitoso=${resPush.exitoso} (error: ${resPush.error})');

@@ -2,11 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 
-import '../Controladores/controlador_inicio.dart';
 import '../Controladores/controlador_inventario.dart';
 import '../Controladores/controlador_ventas.dart';
 import '../Modelos/producto.dart';
-import '../Modelos/venta.dart';
 import '../Tema/app_theme.dart';
 import '../Servicios/motor_feedback.dart';
 import '../Utilidades/debouncer.dart';

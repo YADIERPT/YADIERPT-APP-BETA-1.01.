@@ -30,6 +30,10 @@
 # 6. Cámara y Procesamiento de Imágenes
 -keep class io.flutter.plugins.camera.** { *; }
 -keep class io.flutter.plugins.imagepicker.** { *; }
+-keep class com.fluttercandies.** { *; }
+-dontwarn com.fluttercandies.**
+-keep class com.tekartik.sqflite.** { *; }
+-dontwarn com.tekartik.sqflite.**
 
 # 7. Supresión de advertencias para componentes opcionales de Google Play Store (App 100% offline)
 -dontwarn com.google.android.play.core.**

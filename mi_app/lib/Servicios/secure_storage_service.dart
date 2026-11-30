@@ -39,8 +39,7 @@ class SecureStorageService {
   /// Opciones de configuración segura para cada plataforma.
   final FlutterSecureStorage _storage = const FlutterSecureStorage(
     aOptions: AndroidOptions(
-      // Utiliza MasterKeys de Android Keystore con cifrado AES-256 GCM
-      encryptedSharedPreferences: true,
+      // Cifrado AES-GCM con RSA-OAEP y migración automática desde EncryptedSharedPreferences (v10)
       resetOnError: false,
     ),
     iOptions: IOSOptions(

@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 import '../BaseDatos/base_datos.dart';
 import 'servicio_supabase.dart';
 import 'servicio_conectividad.dart';
+import 'servicio_almacenamiento_imagenes.dart';
 
 /// Resultado detallado de una operación de subida (PUSH) por lotes.
 class SyncPushResult {
@@ -124,6 +125,7 @@ class SyncService {
   static const int batchSizePredeterminado = 50;
 
   bool _sincronizando = false;
+  bool _sincronizandoImagenes = false;
   bool get sincronizando => _sincronizando;
 
   /// Orden relacional estricto para sincronización:
@@ -198,18 +200,18 @@ class SyncService {
   // ===========================================================================
 
   /// Ejecuta el ciclo completo de sincronización secuencial en el orden:
-  /// 1. `pushLocalChanges()`: Sube registros de datos locales pendientes (`is_synced == 0`).
-  /// 2. `syncImages()`: Comprime y sube archivos físicos locales a Supabase Storage.
+  /// 1. `syncImages()`: Comprime y sube archivos físicos locales a Supabase Storage.
+  /// 2. `pushLocalChanges()`: Sube registros de datos locales pendientes (`is_synced == 0`) ya con URLs públicas.
   /// 3. `pullCloudChanges()`: Descarga mutaciones de la nube aplicando cursor y Upsert masivo.
   Future<SyncCycleResult> syncAll({
     SupabaseClient? clientOverride,
     Database? dbOverride,
   }) async {
-    final resPush = await pushLocalChanges(
+    final resImages = await syncImages(
       clientOverride: clientOverride,
       dbOverride: dbOverride,
     );
-    final resImages = await syncImages(
+    final resPush = await pushLocalChanges(
       clientOverride: clientOverride,
       dbOverride: dbOverride,
     );
@@ -227,6 +229,22 @@ class SyncService {
       imagesResult: resImages,
       pullResult: resPull,
       error: error,
+    );
+  }
+
+  /// Sube imágenes pendientes a Storage y luego empuja cambios locales a Supabase.
+  /// Garantiza que nunca se publiquen rutas de archivos locales del dispositivo en PostgreSQL.
+  Future<void> pushConImagenes({
+    SupabaseClient? clientOverride,
+    Database? dbOverride,
+  }) async {
+    await syncImages(
+      clientOverride: clientOverride,
+      dbOverride: dbOverride,
+    );
+    await pushLocalChanges(
+      clientOverride: clientOverride,
+      dbOverride: dbOverride,
     );
   }
 
@@ -329,6 +347,7 @@ class SyncService {
 
           final List<Map<String, dynamic>> lotePayloads = [];
           final List<dynamic> idsParaMarcar = [];
+          final List<String> uuidsParaLimpiarCola = [];
 
           for (final fila in lote) {
             final idValor = fila[config.campoId] ?? fila['id'] ?? fila['uuid'];
@@ -340,38 +359,51 @@ class SyncService {
 
             lotePayloads.add(payload);
             idsParaMarcar.add(idValor);
+            final uuidValor = (fila['uuid'] ?? payload['uuid'])?.toString();
+            if (uuidValor != null && uuidValor.isNotEmpty) {
+              uuidsParaLimpiarCola.add(uuidValor);
+            }
           }
 
           if (lotePayloads.isEmpty) continue;
 
           try {
-            // 6. Subir lote a Supabase mediante upsert con fallback por Primary Key
-            if (upsertHandlerOverride != null) {
-              await upsertHandlerOverride(config.nombreRemoto, lotePayloads);
-            } else {
-              try {
-                if (config.onConflict != null) {
-                  await client!
-                      .from(config.nombreRemoto)
-                      .upsert(lotePayloads, onConflict: config.onConflict);
-                } else {
-                  await client!
-                      .from(config.nombreRemoto)
-                      .upsert(lotePayloads);
-                }
-              } catch (eUpsert) {
-                final errUpsert = eUpsert.toString().toLowerCase();
-                final bool esFalloConstraint = errUpsert.contains('42p10') ||
-                    errUpsert.contains('inference') ||
-                    errUpsert.contains('constraint') ||
-                    errUpsert.contains('on conflict') ||
-                    errUpsert.contains('on_conflict');
-                if (esFalloConstraint && config.onConflict != null) {
-                  debugPrint(
-                      'SyncService [PUSH]: Conflicto de restricción en onConflict (${config.onConflict}) para ${config.nombreRemoto}. Reintentando por Primary Key: $eUpsert');
-                  await client!.from(config.nombreRemoto).upsert(lotePayloads);
-                } else {
-                  rethrow;
+            // 6. Subir lote a Supabase mediante upsert agrupando por firma de claves
+            // (PostgREST requiere que todos los objetos de un upsert masivo tengan las mismas claves)
+            final Map<String, List<Map<String, dynamic>>> gruposPorClaves = {};
+            for (final payload in lotePayloads) {
+              final firma = payload.keys.join('|');
+              gruposPorClaves.putIfAbsent(firma, () => []).add(payload);
+            }
+
+            for (final grupoPayloads in gruposPorClaves.values) {
+              if (upsertHandlerOverride != null) {
+                await upsertHandlerOverride(config.nombreRemoto, grupoPayloads);
+              } else {
+                try {
+                  if (config.onConflict != null) {
+                    await client!
+                        .from(config.nombreRemoto)
+                        .upsert(grupoPayloads, onConflict: config.onConflict);
+                  } else {
+                    await client!
+                        .from(config.nombreRemoto)
+                        .upsert(grupoPayloads);
+                  }
+                } catch (eUpsert) {
+                  final errUpsert = eUpsert.toString().toLowerCase();
+                  final bool esFalloConstraint = errUpsert.contains('42p10') ||
+                      errUpsert.contains('inference') ||
+                      errUpsert.contains('constraint') ||
+                      errUpsert.contains('on conflict') ||
+                      errUpsert.contains('on_conflict');
+                  if (esFalloConstraint && config.onConflict != null) {
+                    debugPrint(
+                        'SyncService [PUSH]: Conflicto de restricción en onConflict (${config.onConflict}) para ${config.nombreRemoto}. Reintentando por Primary Key: $eUpsert');
+                    await client!.from(config.nombreRemoto).upsert(grupoPayloads);
+                  } else {
+                    rethrow;
+                  }
                 }
               }
             }
@@ -389,6 +421,19 @@ class SyncService {
                   whereArgs: [id],
                 );
               }
+              if (uuidsParaLimpiarCola.isNotEmpty) {
+                try {
+                  for (final u in uuidsParaLimpiarCola) {
+                    await txn.delete(
+                      'cola_sincronizacion',
+                      where: 'tabla = ? AND registro_uuid = ?',
+                      whereArgs: [config.nombreRemoto, u],
+                    );
+                  }
+                } catch (_) {
+                  // La tabla cola_sincronizacion puede no existir en entornos aislados de prueba
+                }
+              }
             });
 
             subidosTabla += lotePayloads.length;
@@ -399,12 +444,7 @@ class SyncService {
             debugPrint(
                 'SyncService [PUSH]: Error al subir lote de $tablaLocalReal a Supabase: $e');
             final errStr = e.toString().toLowerCase();
-            final bool tablaInexistente = errStr.contains('pgrst205') ||
-                errStr.contains('does not exist') ||
-                errStr.contains('not found') ||
-                errStr.contains('42p01') ||
-                errStr.contains('relation');
-            if (tablaInexistente) {
+            if (_esTablaRemotaInexistente(e, config.nombreRemoto)) {
               debugPrint(
                   'SyncService [PUSH]: La tabla remota ${config.nombreRemoto} aún no existe en Supabase. Omitiendo.');
               continue;
@@ -555,12 +595,7 @@ class SyncService {
         } catch (e) {
           debugPrint('SyncService [PULL]: Aviso al consultar ${config.nombreRemoto} en Supabase: $e');
           final errStr = e.toString().toLowerCase();
-          final bool tablaInexistente = errStr.contains('pgrst205') ||
-              errStr.contains('does not exist') ||
-              errStr.contains('not found') ||
-              errStr.contains('42p01') ||
-              errStr.contains('relation');
-          if (tablaInexistente) {
+          if (_esTablaRemotaInexistente(e, config.nombreRemoto)) {
             descargadosPorTabla[tablaLocalReal] = 0;
             continue;
           }
@@ -698,6 +733,16 @@ class SyncService {
     String bucket = bucketImagenesProductos,
     int umbralCompresionBytes = 300 * 1024, // 300 KB
   }) async {
+    int esperaMs = 0;
+    while (_sincronizandoImagenes && esperaMs < 6000) {
+      await Future.delayed(const Duration(milliseconds: 200));
+      esperaMs += 200;
+    }
+    if (_sincronizandoImagenes) {
+      return const SyncImagesResult(exitoso: true, totalImagenesSubidas: 0);
+    }
+
+    _sincronizandoImagenes = true;
     int subidas = 0;
     final List<String> urlsGeneradas = [];
 
@@ -749,13 +794,17 @@ class SyncService {
       for (final prod in productos) {
         final String imagenesRaw = prod['imagenes']?.toString() ?? '';
         final String prodUuid = prod['uuid']?.toString() ?? prod['id']?.toString() ?? const Uuid().v4();
-        final List<String> rutas = imagenesRaw.split(',');
+        final List<String> rutas = imagenesRaw
+            .split(',')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
         final List<String> rutasActualizadas = [];
         bool huboCambios = false;
+        final String version = DateTime.now().millisecondsSinceEpoch.toString();
 
-        for (final ruta in rutas) {
-          final rutaLimpia = ruta.trim();
-          if (rutaLimpia.isEmpty) continue;
+        for (int idx = 0; idx < rutas.length; idx++) {
+          final rutaLimpia = rutas[idx];
 
           // Si ya es una URL web o asset de la app, conservar intacta
           if (_esUrlRemotaOAsset(rutaLimpia)) {
@@ -763,34 +812,56 @@ class SyncService {
             continue;
           }
 
-          final archivoLocal = File(rutaLimpia);
-          if (!archivoLocal.existsSync()) {
-            debugPrint('SyncService [STORAGE]: El archivo local $rutaLimpia no existe en disco. Omitiendo.');
-            rutasActualizadas.add(rutaLimpia);
-            continue;
+          File? archivoLocal = File(rutaLimpia);
+          if (!archivoLocal.existsSync() || archivoLocal.lengthSync() == 0) {
+            final bool esThumb = idx == 1 || rutaLimpia.contains('_thumb');
+            final respaldo = await ServicioAlmacenamientoImagenes.instancia
+                .obtenerArchivoCache(prodUuid, esMiniatura: esThumb);
+            if (respaldo != null &&
+                respaldo.existsSync() &&
+                respaldo.lengthSync() > 0) {
+              archivoLocal = respaldo;
+            } else {
+              debugPrint('SyncService [STORAGE]: El archivo local $rutaLimpia no existe en disco. Omitiendo.');
+              rutasActualizadas.add(rutaLimpia);
+              continue;
+            }
           }
 
-          // 4. Compresión inteligente previa a la subida si es pesada (> 300 KB)
-          final File archivoASubir = await _comprimirSiEsPesada(
-            archivoLocal,
-            umbralBytes: umbralCompresionBytes,
-          );
+          // 4. Compresión inteligente previa a la subida si es pesada (> 300 KB) y no es WebP ya optimizada
+          final bool yaOptimizadaLocal =
+              archivoLocal.path.endsWith('_principal.webp') ||
+                  archivoLocal.path.endsWith('_thumb.webp');
+          final File archivoASubir = yaOptimizadaLocal
+              ? archivoLocal
+              : await _comprimirSiEsPesada(
+                  archivoLocal,
+                  umbralBytes: umbralCompresionBytes,
+                );
 
           try {
             // 5. Subir archivo a Supabase Storage
-            final String remotePath = '$prodUuid/${DateTime.now().millisecondsSinceEpoch}_${p.basenameWithoutExtension(archivoLocal.path)}.webp';
             final String publicUrl;
 
             if (storageUploaderOverride != null) {
+              final String remotePath =
+                  '$prodUuid/${DateTime.now().millisecondsSinceEpoch}_${p.basenameWithoutExtension(archivoLocal.path)}.webp';
               publicUrl = await storageUploaderOverride(bucket, remotePath, archivoASubir);
             } else {
+              final bool esThumb =
+                  (rutas.length >= 2 && idx == 1) || rutaLimpia.contains('_thumb');
+              final String remotePath = idx == 0
+                  ? '$prodUuid/principal.webp'
+                  : (esThumb ? '$prodUuid/miniatura.webp' : '$prodUuid/extra_$idx.webp');
               final storage = client!.storage.from(bucket);
               await storage.upload(
                 remotePath,
                 archivoASubir,
                 fileOptions: const FileOptions(upsert: true, contentType: 'image/webp'),
               );
-              publicUrl = storage.getPublicUrl(remotePath);
+              final rawUrl = storage.getPublicUrl(remotePath);
+              final sep = rawUrl.contains('?') ? '&' : '?';
+              publicUrl = '$rawUrl${sep}v=$version';
             }
 
             rutasActualizadas.add(publicUrl);
@@ -802,6 +873,14 @@ class SyncService {
             debugPrint('SyncService [STORAGE]: Error al subir imagen $rutaLimpia: $e');
             // Si falla la subida de esta imagen, conservamos la ruta local para el próximo reintento
             rutasActualizadas.add(rutaLimpia);
+          } finally {
+            if (archivoASubir.path != archivoLocal.path) {
+              try {
+                if (archivoASubir.existsSync()) {
+                  archivoASubir.deleteSync();
+                }
+              } catch (_) {}
+            }
           }
         }
 
@@ -818,6 +897,8 @@ class SyncService {
             where: 'id = ?',
             whereArgs: [prod['id']],
           );
+          await ServicioAlmacenamientoImagenes.instancia
+              .eliminarDeCola(prodUuid);
         }
       }
 
@@ -854,6 +935,8 @@ class SyncService {
         urlsGeneradas: urlsGeneradas,
         error: e.toString(),
       );
+    } finally {
+      _sincronizandoImagenes = false;
     }
   }
 
@@ -1015,6 +1098,22 @@ class SyncService {
     return int.tryParse(val.toString().trim()) ?? 0;
   }
 
+  /// Determina si un error de Supabase/PostgreSQL indica que la tabla remota
+  /// aún no existe, sin confundirlo con errores de funciones o triggers (ej. 42883).
+  static bool _esTablaRemotaInexistente(Object error, String nombreTabla) {
+    final errStr = error.toString().toLowerCase();
+    if (errStr.contains('42883') || errStr.contains('function ')) {
+      return false;
+    }
+    final tablaLower = nombreTabla.toLowerCase();
+    return errStr.contains('pgrst205') ||
+        errStr.contains('42p01') ||
+        errStr.contains('could not find the table') ||
+        (errStr.contains('relation') &&
+            errStr.contains('does not exist') &&
+            errStr.contains(tablaLower));
+  }
+
   // ===========================================================================
   // Mapeadores Supabase (PostgreSQL) -> SQLite Local (PULL)
   // ===========================================================================
@@ -1060,20 +1159,26 @@ class SyncService {
     final String uuid = remoto['uuid']?.toString() ?? remoto['id']?.toString() ?? const Uuid().v4();
     String idLocal = remoto['codigo_local']?.toString() ?? remoto['id']?.toString() ?? uuid;
 
-    // Preservar la clave primaria local id si el producto ya existía con este UUID
+    // Preservar la clave primaria local id y verificar si hubo cambios en imágenes
     final existente = await txn.query(
       'productos',
-      columns: ['id'],
+      columns: ['id', 'imagenes', 'is_synced'],
       where: 'uuid = ?',
       whereArgs: [uuid],
       limit: 1,
     );
+    String imagenesPrevias = '';
+    bool tienePendienteLocal = false;
     if (existente.isNotEmpty) {
       idLocal = existente.first['id'].toString();
+      imagenesPrevias = existente.first['imagenes']?.toString().trim() ?? '';
+      tienePendienteLocal = (existente.first['is_synced'] as num?)?.toInt() == 0;
     }
 
-    final String imgUrl = remoto['imagen_url']?.toString() ?? '';
-    final String thumbUrl = remoto['miniatura_url']?.toString() ?? '';
+    final String rawImgUrl = remoto['imagen_url']?.toString().trim() ?? '';
+    final String rawThumbUrl = remoto['miniatura_url']?.toString().trim() ?? '';
+    final String imgUrl = _esUrlRemotaOAsset(rawImgUrl) ? rawImgUrl : '';
+    final String thumbUrl = _esUrlRemotaOAsset(rawThumbUrl) ? rawThumbUrl : '';
     String imagenesStr = '';
     if (imgUrl.isNotEmpty && thumbUrl.isNotEmpty && imgUrl != thumbUrl) {
       imagenesStr = '$imgUrl,$thumbUrl';
@@ -1081,6 +1186,46 @@ class SyncService {
       imagenesStr = imgUrl;
     } else if (thumbUrl.isNotEmpty) {
       imagenesStr = thumbUrl;
+    }
+
+    // Proteger imágenes locales aún no subidas a Storage frente a un PULL con campos remotos vacíos
+    final bool localTieneArchivoSinSubir = imagenesPrevias.isNotEmpty &&
+        imagenesPrevias
+            .split(',')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .any((r) => !_esUrlRemotaOAsset(r));
+    if (tienePendienteLocal && localTieneArchivoSinSubir && imagenesStr.isEmpty) {
+      imagenesStr = imagenesPrevias;
+    } else {
+      final bool imagenCambio =
+          imagenesPrevias.isNotEmpty && imagenesPrevias != imagenesStr;
+      if (imagenCambio && imagenesStr.isEmpty) {
+        ServicioAlmacenamientoImagenes.instancia
+            .limpiarImagenLocal(uuid, eliminarColaPendiente: false)
+            .ignore();
+      } else {
+        // Pre-cacheo acotado de miniatura para carga instantánea y modo offline
+        final urlParaCache = thumbUrl.isNotEmpty ? thumbUrl : imgUrl;
+        if (urlParaCache.isNotEmpty && uuid.isNotEmpty) {
+          if (imagenCambio) {
+            ServicioAlmacenamientoImagenes.instancia
+                .limpiarImagenLocal(uuid, eliminarColaPendiente: false)
+                .then((_) {
+              ServicioAlmacenamientoImagenes.instancia.encolarPrecargaMiniatura(
+                uuid: uuid,
+                url: urlParaCache,
+                forzar: true,
+              );
+            }).ignore();
+          } else {
+            ServicioAlmacenamientoImagenes.instancia.encolarPrecargaMiniatura(
+              uuid: uuid,
+              url: urlParaCache,
+            );
+          }
+        }
+      }
     }
 
     final numPrecioRemoto = remoto['precio_venta'] ?? remoto['precioVenta'] ?? remoto['precio'] ?? 0.0;
@@ -1094,9 +1239,9 @@ class SyncService {
         : (double.tryParse(numCostoRemoto.toString()) ?? 0.0);
 
     final numStockRemoto = remoto['stock'] ?? remoto['cantidadEnInventario'] ?? 0;
-    final int stockLocal = (numStockRemoto is num)
+    final int stockLocal = ((numStockRemoto is num)
         ? numStockRemoto.toInt()
-        : (int.tryParse(numStockRemoto.toString()) ?? 0);
+        : (int.tryParse(numStockRemoto.toString()) ?? 0)).clamp(0, 999999);
 
     final numUmbralRemoto = remoto['umbral_stock_critico'] ?? remoto['umbralStockCritico'] ?? 5;
     final int umbralLocal = (numUmbralRemoto is num)
@@ -1473,7 +1618,20 @@ class SyncService {
         ? local['nombre'].toString().trim()
         : 'Producto sin nombre';
 
-    return {
+    final String imagenesRaw = local['imagenes']?.toString().trim() ?? '';
+    final List<String> rutas = imagenesRaw.isNotEmpty
+        ? imagenesRaw
+            .split(',')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const [];
+    final List<String> rutasPublicables =
+        rutas.where(_esUrlRemotaOAsset).toList();
+    final bool tieneSoloRutasLocales =
+        rutas.isNotEmpty && rutasPublicables.isEmpty;
+
+    final Map<String, dynamic> payload = {
       'uuid': local['uuid'] ?? local['id'],
       'codigo_local': local['id'],
       'nombre': nombreFinal,
@@ -1484,19 +1642,26 @@ class SyncService {
       'stock': stockFinal,
       'umbral_stock_critico': umbralFinal,
       'activo': local['activo'] == 1 || local['activo'] == true,
-      'imagen_url': local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
-          ? local['imagenes'].toString().split(',').first
-          : null,
-      'miniatura_url': local['imagenes'] != null &&
-              local['imagenes'].toString().split(',').length > 1
-          ? local['imagenes'].toString().split(',')[1]
-          : (local['imagenes'] != null && local['imagenes'].toString().isNotEmpty
-              ? local['imagenes'].toString().split(',').first
-              : null),
       'created_at': local['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'deleted_at': local['deleted_at'],
     };
+
+    // NUNCA enviar rutas del sistema de archivos local (/data/user/0/...) a Supabase.
+    // Si la lista está vacía (sin foto o foto eliminada), enviar null para limpiar en remoto.
+    // Si solo contiene rutas locales pendientes de subir a Storage, omitir las columnas
+    // para no borrar una URL remota válida previa mientras se completa syncImages().
+    if (rutas.isEmpty) {
+      payload['imagen_url'] = null;
+      payload['miniatura_url'] = null;
+    } else if (!tieneSoloRutasLocales) {
+      payload['imagen_url'] = rutasPublicables.first;
+      payload['miniatura_url'] = rutasPublicables.length > 1
+          ? rutasPublicables[1]
+          : rutasPublicables.first;
+    }
+
+    return payload;
   }
 
   static Map<String, dynamic> _mapearVentaASupabase(Map<String, dynamic> local) {
@@ -1506,7 +1671,7 @@ class SyncService {
     return {
       'uuid': local['uuid'] ?? local['id'],
       'folio_local': local['id'],
-      'colaborador_uuid': local['colaborador_uuid'],
+      'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
       'fecha': local['fecha'],
       'estado': local['estado'],
       'forma_pago': 'Efectivo',
@@ -1524,12 +1689,23 @@ class SyncService {
   static Map<String, dynamic> _mapearArticuloVentaASupabase(Map<String, dynamic> local) {
     final String ventaUuid = local['venta_uuid']?.toString() ?? local['venta_id']?.toString() ?? '';
     final String productoUuid = local['producto_uuid']?.toString() ?? local['producto_id']?.toString() ?? '';
+
+    // Leer precio con todas las variantes posibles de clave (camelCase y snake_case).
+    // Si llega null o 0.0, Supabase rechaza el registro por NOT NULL — el fallback a 0.0
+    // evita el crash y deja el registro marcado como sincronizado para no bloquearse.
+    final double precioUnitario = _parsearDouble(
+      local['precioUnitario'] ??
+          local['precio_unitario'] ??
+          local['precio'] ??
+          0.0,
+    );
+
     return {
       'uuid': local['uuid'] ?? local['id']?.toString(),
       'venta_uuid': ventaUuid,
       'producto_uuid': productoUuid,
       'cantidad': _parsearInt(local['cantidad']),
-      'precio_unitario': _parsearDouble(local['precioUnitario'] ?? local['precio_unitario']),
+      'precio_unitario': precioUnitario,
       'created_at': local['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'deleted_at': local['deleted_at'],
@@ -1550,7 +1726,7 @@ class SyncService {
       'nombre': local['nombre'],
       'clave': local['clave'],
       'rol': rolNorm,
-      'auth_user_id': local['auth_user_id'],
+      'auth_user_id': _nullSiVacio(local['auth_user_id']),
       'activo': local['activo'] == null || local['activo'] == 1,
       'created_at': local['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
       'updated_at': local['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
@@ -1558,17 +1734,24 @@ class SyncService {
     };
   }
 
+  static String? _nullSiVacio(dynamic v) {
+    if (v == null) return null;
+    final s = v.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
   static Map<String, dynamic> _mapearMovimientoInventarioASupabase(Map<String, dynamic> local) {
     final nowIso = DateTime.now().toUtc().toIso8601String();
+    final tipoRaw = local['tipo']?.toString().trim().toLowerCase() ?? '';
     return {
       'uuid': local['uuid'],
       'producto_uuid': local['producto_uuid'],
-      'tipo': local['tipo']?.toString() ?? 'ajuste',
+      'tipo': tipoRaw.isNotEmpty ? tipoRaw : 'ajuste',
       'cantidad': local['cantidad'] ?? 0,
-      'referencia_uuid': local['referencia_uuid'],
+      'referencia_uuid': _nullSiVacio(local['referencia_uuid']),
       'motivo': local['motivo'],
-      'colaborador_uuid': local['colaborador_uuid'],
-      'dispositivo_id': local['dispositivo_id'],
+      'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
+      'dispositivo_id': _nullSiVacio(local['dispositivo_id']),
       'created_at': local['created_at'] ?? nowIso,
       'updated_at': local['updated_at'] ?? local['created_at'] ?? nowIso,
     };
@@ -1628,8 +1811,8 @@ class SyncService {
     return {
       'uuid': local['uuid'] ?? local['id'] ?? const Uuid().v4(),
       'venta_uuid': local['venta_uuid'] ?? local['venta_id'],
-      'deudor_uuid': local['deudor_uuid'],
-      'colaborador_uuid': local['colaborador_uuid'],
+      'deudor_uuid': _nullSiVacio(local['deudor_uuid']),
+      'colaborador_uuid': _nullSiVacio(local['colaborador_uuid']),
       'monto': _parsearDouble(local['monto']),
       'metodo_pago': local['metodo_pago'] ?? local['metodoPago'] ?? 'Efectivo',
       'fecha': local['fecha'] ?? nowIso,

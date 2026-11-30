@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../../Controladores/controlador_inventario.dart';
@@ -326,8 +325,8 @@ class _CatalogoBottomSheetState extends State<CatalogoBottomSheet> {
   Widget _buildImagenProducto(Producto prod) {
     return ImagenProductoWidget(
       producto: prod,
-      width: 48,
-      height: 48,
+      width: double.infinity,
+      height: double.infinity,
       borderRadius: BorderRadius.circular(10),
       fit: BoxFit.cover,
       usarMiniatura: true,
